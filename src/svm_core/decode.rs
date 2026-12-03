@@ -16,7 +16,14 @@ use core::{
 	sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::cvm_core::x86::cpuid::CpuidHandlerOps;
+use crate::{
+	cvm_core::x86::{
+		cpuid::CpuidHandlerOps,
+		msr::{MsrHandlerOps, not_virtualized},
+	},
+	mshv_core::MshvVcpuContext,
+	xpf_core::hv_host::x86::ipi::IpiVcpu,
+};
 
 use super::*;
 use custom::SvmCustomVcpu;
@@ -126,6 +133,111 @@ impl CpuidHandlerOps for SvmVcpu
 	fn static_cpuid_data(&self) -> &StaticCpuidData
 	{
 		&self.static_cpuid
+	}
+}
+
+impl MsrHandlerOps for SvmVcpu
+{
+	fn mshv_context(&mut self) -> Option<&mut MshvVcpuContext>
+	{
+		Some(&mut self.mshv_ctxt)
+	}
+
+	fn host_ipi(&self) -> Option<&dyn IpiVcpu>
+	{
+		Some(self)
+	}
+
+	fn handle_efer(&mut self, write: bool, value: &mut u64) -> bool
+	{
+		if write
+		{
+			let efer = Efer::from_bits(*value);
+			self.flags.set_svme(efer.svme());
+			// SVME bit should always be set.
+			self.write_efer(efer.with_svme(true));
+		}
+		else
+		{
+			// The SVME bit should be filtered.
+			*value = self.read_efer().with_svme(self.flags.svme()).into_bits();
+		}
+		true
+	}
+
+	fn handle_tsc_ratio(&mut self, write: bool, _value: &mut u64) -> bool
+	{
+		// TSC Ratio is not supported.
+		if !write
+		{
+			error!("TSC Ratio rdmsr handler is not implemented!");
+		}
+		false
+	}
+
+	fn handle_vm_cr(&mut self, write: bool, value: &mut u64) -> bool
+	{
+		if write
+		{
+			todo!("TODO: VMCR Emulation not implemented yet!");
+		}
+		*value = self.nested_hvm.vmcr;
+		true
+	}
+
+	fn handle_ignne(&mut self, write: bool, value: &mut u64) -> bool
+	{
+		if !write
+		{
+			*value = self.nested_hvm.ignne;
+			true
+		}
+		else if (*value & (u64::MAX - 1)) != 0
+		{
+			// Only the lowest bit can be set to 1.
+			false
+		}
+		else
+		{
+			self.nested_hvm.ignne = *value;
+			true
+		}
+	}
+
+	fn handle_smm_ctl(&mut self, write: bool, _value: &mut u64) -> bool
+	{
+		let op = if write { "wrmsr" } else { "rdmsr" };
+		error!("SMM_CTRL {op} handler is not implemented!");
+		false
+	}
+
+	fn handle_hsave_pa(&mut self, write: bool, value: &mut u64) -> bool
+	{
+		if !write
+		{
+			*value = self.nested_hvm.hsave_pa;
+			true
+		}
+		else if page_4kb_offset(*value) != 0
+		{
+			// HSAVE must be aligned on page-boundary.
+			false
+		}
+		else
+		{
+			self.nested_hvm.hsave_pa = *value;
+			true
+		}
+	}
+
+	fn handle_svm_key(&mut self, write: bool, _value: &mut u64) -> bool
+	{
+		if write
+		{
+			todo!("SVM-Key Emulation is not implemented!");
+		}
+		// Reads are not intercepted because the processor always returns zero.
+		not_virtualized(MSR_SVM_KEY, write)
 	}
 }
 

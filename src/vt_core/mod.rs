@@ -53,7 +53,7 @@ use xpf_core::{
 };
 
 #[allow(dead_code)]
-mod ia32;
+pub(crate) mod ia32;
 #[macro_use]
 #[allow(dead_code)]
 mod vmcs;

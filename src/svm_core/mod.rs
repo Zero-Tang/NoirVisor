@@ -31,7 +31,7 @@ use crate::{
 	disasm::emulator::Instruction,
 	drv_core::{
 		iommu::{IommuOps, create_iommu},
-		lapic::{lapic_is_x2apic_mode, lapic_update_mode, lapic_write_icr},
+		lapic::{lapic_update_mode, lapic_write_icr},
 	},
 	svm_core::decode::{DECODE_ASSIST_SUPPORT, NEXT_RIP_SAVING_SUPPORT},
 	xpf_core::rmt::ReverseMappingTableRoot,

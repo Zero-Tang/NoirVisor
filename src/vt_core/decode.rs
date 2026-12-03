@@ -18,11 +18,16 @@ use core::{
 };
 
 use crate::{
-	cvm_core::x86::cpuid::{CpuidHandlerOps, StaticCpuidData},
+	cvm_core::x86::{
+		cpuid::{CpuidHandlerOps, StaticCpuidData},
+		msr::MsrHandlerOps,
+	},
 	disasm::emulator::EmulatorOps,
+	mshv_core::MshvVcpuContext,
 	vt_core::{VtHypervisor, VtVcpu, vmcs::*},
 	xpf_core::{
 		asm::vt::{vmread16, vmread32, vmread64, vmreadptr, vmwrite16},
+		hv_host::x86::ipi::IpiVcpu,
 		x86::{
 			crdr::{Cr0, Cr4, Xcr0},
 			msr::Efer,
@@ -154,5 +159,31 @@ impl CpuidHandlerOps for VtVcpu
 	fn static_cpuid_data(&self) -> &StaticCpuidData
 	{
 		&self.static_cpuid
+	}
+}
+
+impl MsrHandlerOps for VtVcpu
+{
+	fn mshv_context(&mut self) -> Option<&mut MshvVcpuContext>
+	{
+		Some(&mut self.mshv_ctxt)
+	}
+
+	fn host_ipi(&self) -> Option<&dyn IpiVcpu>
+	{
+		Some(self)
+	}
+
+	fn handle_bios_trig(&mut self, write: bool, value: &mut u64) -> bool
+	{
+		// Prevent the Guest from updating microcode.
+		if !write
+		{
+			// Returning u64::MAX should prevent the guest from loading microcodes,
+			// unless they ignore the current version of microcode.
+			*value = u64::MAX;
+		}
+		// Writes are simply ignored.
+		true
 	}
 }

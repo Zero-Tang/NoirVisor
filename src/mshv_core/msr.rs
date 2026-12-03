@@ -31,12 +31,7 @@ use crate::{
 
 impl MshvVcpuContext
 {
-	fn handle_unknown(&mut self, _write: bool, _value: &mut u64) -> bool
-	{
-		false
-	}
-
-	fn handle_guest_os_id(&mut self, write: bool, value: &mut u64) -> bool
+	pub(crate) fn handle_guest_os_id(&mut self, write: bool, value: &mut u64) -> bool
 	{
 		if write
 		{
@@ -51,7 +46,7 @@ impl MshvVcpuContext
 		true
 	}
 
-	fn handle_hypercall(&mut self, write: bool, value: &mut u64) -> bool
+	pub(crate) fn handle_hypercall(&mut self, write: bool, value: &mut u64) -> bool
 	{
 		if write
 		{
@@ -75,7 +70,7 @@ impl MshvVcpuContext
 		true
 	}
 
-	fn handle_vp_index(&mut self, write: bool, value: &mut u64) -> bool
+	pub(crate) fn handle_vp_index(&mut self, write: bool, value: &mut u64) -> bool
 	{
 		if write
 		{
@@ -88,7 +83,7 @@ impl MshvVcpuContext
 		}
 	}
 
-	fn handle_eoi(&mut self, write: bool, value: &mut u64) -> bool
+	pub(crate) fn handle_eoi(&mut self, write: bool, value: &mut u64) -> bool
 	{
 		if write
 		{
@@ -99,7 +94,7 @@ impl MshvVcpuContext
 		write
 	}
 
-	fn handle_icr(&mut self, write: bool, value: &mut u64) -> bool
+	pub(crate) fn handle_icr(&mut self, write: bool, value: &mut u64) -> bool
 	{
 		if write
 		{
@@ -116,7 +111,7 @@ impl MshvVcpuContext
 		true
 	}
 
-	fn handle_tpr(&mut self, write: bool, value: &mut u64) -> bool
+	pub(crate) fn handle_tpr(&mut self, write: bool, value: &mut u64) -> bool
 	{
 		// Synthetic TPR has the same structure as CR8, so just simply forward the access to cr8 register.
 		if write
@@ -131,7 +126,7 @@ impl MshvVcpuContext
 		true
 	}
 
-	fn handle_crash_param<const N: usize>(&mut self, write: bool, value: &mut u64) -> bool
+	pub(crate) fn handle_crash_param<const N: usize>(&mut self, write: bool, value: &mut u64) -> bool
 	{
 		if write
 		{
@@ -144,7 +139,7 @@ impl MshvVcpuContext
 		true
 	}
 
-	fn handle_crash_ctl(&mut self, write: bool, value: &mut u64) -> bool
+	pub(crate) fn handle_crash_ctl(&mut self, write: bool, value: &mut u64) -> bool
 	{
 		if write
 		{
@@ -212,61 +207,6 @@ pub struct CrashControl
 	pub crash_message: bool,
 	/// The guest has written the crash parameters. The hypervisor should log them.
 	pub crash_notify: bool,
-}
-
-/// Microsoft Hypervisor Top Level Functional Specification MSR Handler
-///
-/// This function should be implemented as a method of `MshvVcpuContext`. The `context` argument should be `&mut self`. \
-/// The `write` indicates whether the VM-Exit is induced by `wrmsr` or `rdmsr` instruction. \
-/// The `value` indicates the result value.
-/// - If `write` is true, the content referenced by `value` is undefined.
-/// - If `write` is false, `value` is referencing the content to be written into the specified MSR.
-///
-/// The return value indicates if this MSR-access is successful or not.
-/// - If successful, advance the rip and resume the guest.
-/// - If failed, inject `#GP(0)` exception and resume the guest.
-pub type TlfsMsrHandler = fn(context: &mut MshvVcpuContext, write: bool, value: &mut u64) -> bool;
-
-const MSHV_MSR_HANDLERS_COUNT: usize = 12;
-
-static MSHV_MSR_INDICES: [u32; MSHV_MSR_HANDLERS_COUNT] = [
-	HV_X64_MSR_GUEST_OS_ID,
-	HV_X64_MSR_HYPERCALL,
-	HV_X64_MSR_VP_INDEX,
-	HV_X64_MSR_EOI,
-	HV_X64_MSR_ICR,
-	HV_X64_MSR_TPR,
-	HV_X64_MSR_CRASH_P0,
-	HV_X64_MSR_CRASH_P1,
-	HV_X64_MSR_CRASH_P2,
-	HV_X64_MSR_CRASH_P3,
-	HV_X64_MSR_CRASH_P4,
-	HV_X64_MSR_CRASH_CTL,
-];
-
-static MSHV_MSR_HANDLERS: [TlfsMsrHandler; MSHV_MSR_HANDLERS_COUNT] = [
-	MshvVcpuContext::handle_guest_os_id,
-	MshvVcpuContext::handle_hypercall,
-	MshvVcpuContext::handle_vp_index,
-	MshvVcpuContext::handle_eoi,
-	MshvVcpuContext::handle_icr,
-	MshvVcpuContext::handle_tpr,
-	MshvVcpuContext::handle_crash_param::<0>,
-	MshvVcpuContext::handle_crash_param::<1>,
-	MshvVcpuContext::handle_crash_param::<2>,
-	MshvVcpuContext::handle_crash_param::<3>,
-	MshvVcpuContext::handle_crash_param::<4>,
-	MshvVcpuContext::handle_crash_ctl,
-];
-
-pub fn dispatch_mshv_msr_handler(index: u32) -> TlfsMsrHandler
-{
-	// Use binary-search to look for handler.
-	match MSHV_MSR_INDICES.binary_search(&index)
-	{
-		Ok(i) => MSHV_MSR_HANDLERS[i],
-		Err(_) => MshvVcpuContext::handle_unknown,
-	}
 }
 
 #[bitfield(u64)]
