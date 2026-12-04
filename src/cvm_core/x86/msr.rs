@@ -18,7 +18,7 @@ use static_collections::bitmap::RefBitmap;
 use crate::{
 	disasm::emulator::EmulatorOps,
 	drv_core::lapic::{lapic_is_x2apic_mode, lapic_write_base},
-	mshv_core::{MshvVcpuContext, msr::*},
+	mshv_core::{MshvVcpuOps, msr::*},
 	svm_core::amd64::msr::*,
 	vt_core::ia32::msr::{MSR_BIOS_UPDATE_TRIGGER, MSR_MISC_ENABLE},
 	xpf_core::{
@@ -51,10 +51,10 @@ macro_rules! define_msr_handlers {
 /// A vCPU overrides the methods only for MSRs it intercepts.
 pub trait MsrHandlerOps: EmulatorOps
 {
-	/// ## `mshv_context` method
-	/// Returns the Microsoft TLFS context of the vCPU. \
+	/// ## `mshv_vcpu` method
+	/// Returns this vCPU as a Microsoft TLFS vCPU. \
 	/// Return `None` if TLFS synthetic MSRs are not presented to this vCPU.
-	fn mshv_context(&mut self) -> Option<&mut MshvVcpuContext>
+	fn mshv_vcpu(&mut self) -> Option<&mut dyn MshvVcpuOps>
 	{
 		None
 	}
@@ -204,12 +204,12 @@ fn handle_x2apic_icr(vcpu: &mut (dyn MsrHandlerOps + 'static), write: bool, valu
 	}
 }
 
-// Forward the access of TLFS synthetic MSRs to the TLFS context.
+// Forward the access of TLFS synthetic MSRs to the TLFS vCPU.
 macro_rules! tlfs_handler {
 	($index:expr, $f:expr) => {
-		|vcpu: &mut (dyn MsrHandlerOps + 'static), write: bool, value: &mut u64| match vcpu.mshv_context()
+		|vcpu: &mut (dyn MsrHandlerOps + 'static), write: bool, value: &mut u64| match vcpu.mshv_vcpu()
 		{
-			Some(ctxt) => $f(ctxt, write, value),
+			Some(mshv) => $f(mshv, write, value),
 			None => not_virtualized($index, write),
 		}
 	};
@@ -271,28 +271,28 @@ static MSR_HANDLER_GROUPS: [MsrHandlerGroup; 14] = [
 	MsrHandlerGroup {
 		start: HV_X64_MSR_GUEST_OS_ID,
 		group: &[
-			tlfs_handler!(HV_X64_MSR_GUEST_OS_ID, MshvVcpuContext::handle_guest_os_id),
-			tlfs_handler!(HV_X64_MSR_HYPERCALL, MshvVcpuContext::handle_hypercall),
-			tlfs_handler!(HV_X64_MSR_VP_INDEX, MshvVcpuContext::handle_vp_index),
+			tlfs_handler!(HV_X64_MSR_GUEST_OS_ID, handle_guest_os_id),
+			tlfs_handler!(HV_X64_MSR_HYPERCALL, handle_hypercall),
+			tlfs_handler!(HV_X64_MSR_VP_INDEX, handle_vp_index),
 		],
 	},
 	MsrHandlerGroup {
 		start: HV_X64_MSR_EOI,
 		group: &[
-			tlfs_handler!(HV_X64_MSR_EOI, MshvVcpuContext::handle_eoi),
-			tlfs_handler!(HV_X64_MSR_ICR, MshvVcpuContext::handle_icr),
-			tlfs_handler!(HV_X64_MSR_TPR, MshvVcpuContext::handle_tpr),
+			tlfs_handler!(HV_X64_MSR_EOI, handle_eoi),
+			tlfs_handler!(HV_X64_MSR_ICR, handle_icr),
+			tlfs_handler!(HV_X64_MSR_TPR, handle_tpr),
 		],
 	},
 	MsrHandlerGroup {
 		start: HV_X64_MSR_CRASH_P0,
 		group: &[
-			tlfs_handler!(HV_X64_MSR_CRASH_P0, MshvVcpuContext::handle_crash_param::<0>),
-			tlfs_handler!(HV_X64_MSR_CRASH_P1, MshvVcpuContext::handle_crash_param::<1>),
-			tlfs_handler!(HV_X64_MSR_CRASH_P2, MshvVcpuContext::handle_crash_param::<2>),
-			tlfs_handler!(HV_X64_MSR_CRASH_P3, MshvVcpuContext::handle_crash_param::<3>),
-			tlfs_handler!(HV_X64_MSR_CRASH_P4, MshvVcpuContext::handle_crash_param::<4>),
-			tlfs_handler!(HV_X64_MSR_CRASH_CTL, MshvVcpuContext::handle_crash_ctl),
+			tlfs_handler!(HV_X64_MSR_CRASH_P0, handle_crash_param::<0>),
+			tlfs_handler!(HV_X64_MSR_CRASH_P1, handle_crash_param::<1>),
+			tlfs_handler!(HV_X64_MSR_CRASH_P2, handle_crash_param::<2>),
+			tlfs_handler!(HV_X64_MSR_CRASH_P3, handle_crash_param::<3>),
+			tlfs_handler!(HV_X64_MSR_CRASH_P4, handle_crash_param::<4>),
+			tlfs_handler!(HV_X64_MSR_CRASH_CTL, handle_crash_ctl),
 		],
 	},
 	MsrHandlerGroup {

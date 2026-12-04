@@ -21,7 +21,7 @@ use crate::{
 		cpuid::CpuidHandlerOps,
 		msr::{MsrHandlerOps, not_virtualized},
 	},
-	mshv_core::MshvVcpuContext,
+	mshv_core::MshvVcpuOps,
 	xpf_core::hv_host::x86::ipi::IpiVcpu,
 };
 
@@ -138,9 +138,9 @@ impl CpuidHandlerOps for SvmVcpu
 
 impl MsrHandlerOps for SvmVcpu
 {
-	fn mshv_context(&mut self) -> Option<&mut MshvVcpuContext>
+	fn mshv_vcpu(&mut self) -> Option<&mut dyn MshvVcpuOps>
 	{
-		Some(&mut self.mshv_ctxt)
+		Some(self)
 	}
 
 	fn host_ipi(&self) -> Option<&dyn IpiVcpu>

@@ -18,7 +18,7 @@ use log::{error, info, trace, warn};
 
 use super::hvcall::{MSHV_HYPERCALL_CODE32, MSHV_HYPERCALL_CODE64};
 use crate::{
-	mshv_core::MshvVcpuContext,
+	mshv_core::MshvVcpuOps,
 	xpf_core::{
 		asm::{
 			crdr::{read_cr8, write_cr8},
@@ -29,169 +29,172 @@ use crate::{
 	},
 };
 
-impl MshvVcpuContext
+// The handlers of TLFS synthetic MSRs. See the `MsrHandler` type for the semantics of `write`, `value` and the return value.
+
+pub(crate) fn handle_guest_os_id(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
 {
-	pub(crate) fn handle_guest_os_id(&mut self, write: bool, value: &mut u64) -> bool
+	let ctxt = vcpu.mshv_context();
+	if write
 	{
-		if write
+		ctxt.guest_os_id = *value;
+		let os = GuestOsId::from(*value);
+		info!("Guest OS: {os}");
+	}
+	else
+	{
+		*value = ctxt.guest_os_id;
+	}
+	true
+}
+
+pub(crate) fn handle_hypercall(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	let long_mode = vcpu.in_long_mode();
+	let ctxt = vcpu.mshv_context();
+	if write
+	{
+		let old = HypercallConfig::from_bits(ctxt.hypercall_gpfn);
+		if !old.locked()
 		{
-			self.guest_os_id = *value;
-			let os = GuestOsId::from(*value);
-			info!("Guest OS: {os}");
+			// This value is changeable only if it is not locked.
+			ctxt.hypercall_gpfn = *value;
+			let src = if long_mode { MSHV_HYPERCALL_CODE64.as_slice() } else { MSHV_HYPERCALL_CODE32.as_slice() };
+			let dest = unsafe {
+				let virt: *mut u8 = noir_find_virt_by_phys(page_4kb_base(*value)).cast();
+				slice::from_raw_parts_mut(virt, src.len())
+			};
+			dest.copy_from_slice(src);
 		}
-		else
-		{
-			*value = self.guest_os_id;
-		}
+	}
+	else
+	{
+		*value = ctxt.hypercall_gpfn;
+	}
+	true
+}
+
+pub(crate) fn handle_vp_index(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	if write
+	{
+		false
+	}
+	else
+	{
+		*value = vcpu.get_vp_index() as u64;
 		true
 	}
+}
 
-	pub(crate) fn handle_hypercall(&mut self, write: bool, value: &mut u64) -> bool
+pub(crate) fn handle_eoi(_vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	if write
 	{
-		if write
+		// FIXME: Check if it's APIC or x2APIC.
+		wrmsr(MSR_X2APIC_EOI, *value);
+	}
+	// This synthetic MSR is write-only.
+	write
+}
+
+pub(crate) fn handle_icr(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	if write
+	{
+		let hi = (*value >> 32) as u32;
+		let lo = *value as u32;
+		trace!("Issuing IPI with ICR-HI=0x{hi:X}, ICR-LO=0x{lo:X}...");
+		vcpu.inform_apic_icr(lo, hi);
+	}
+	else
+	{
+		// FIXME: Check if it's APIC or x2APIC
+		*value = rdmsr(MSR_X2APIC_ICR);
+	}
+	true
+}
+
+pub(crate) fn handle_tpr(_vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	// Synthetic TPR has the same structure as CR8, so just simply forward the access to cr8 register.
+	if write
+	{
+		trace!("Raising cr8 to {value}...");
+		write_cr8(*value);
+	}
+	else
+	{
+		*value = read_cr8();
+	}
+	true
+}
+
+pub(crate) fn handle_crash_param<const N: usize>(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	let ctxt = vcpu.mshv_context();
+	if write
+	{
+		ctxt.crash_params[N] = *value;
+	}
+	else
+	{
+		*value = ctxt.crash_params[N];
+	}
+	true
+}
+
+pub(crate) fn handle_crash_ctl(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	if write
+	{
+		let ctl = CrashControl::from_bits(*value);
+		if ctl.crash_notify()
 		{
-			let old = HypercallConfig::from_bits(self.hypercall_gpfn);
-			if !old.locked()
+			let [p0, p1, p2, p3, p4] = vcpu.mshv_context().crash_params;
+			error!("Guest reported a crash on vCPU {}!", vcpu.get_vp_index());
+			error!("P0=0x{p0:016X}, P1=0x{p1:016X}, P2=0x{p2:016X}, P3=0x{p3:016X}, P4=0x{p4:016X}");
+			if ctl.crash_message()
 			{
-				// This value is changeable only if it is not locked.
-				self.hypercall_gpfn = *value;
-				let src = if self.in_long_mode() { MSHV_HYPERCALL_CODE64.as_slice() } else { MSHV_HYPERCALL_CODE32.as_slice() };
-				let dest = unsafe {
-					let virt: *mut u8 = noir_find_virt_by_phys(page_4kb_base(*value)).cast();
-					slice::from_raw_parts_mut(virt, src.len())
-				};
-				dest.copy_from_slice(src);
+				// P3 is the guest-physical address of the message. P4 is the length of the message.
+				log_crash_message(p3, p4);
 			}
 		}
-		else
-		{
-			*value = self.hypercall_gpfn;
-		}
-		true
 	}
-
-	pub(crate) fn handle_vp_index(&mut self, write: bool, value: &mut u64) -> bool
+	else
 	{
-		if write
-		{
-			false
-		}
-		else
-		{
-			*value = self.get_vp_index() as u64;
-			true
-		}
+		// Report the supported crash actions.
+		*value = CrashControl::new().with_crash_message(true).with_crash_notify(true).into_bits();
 	}
+	true
+}
 
-	pub(crate) fn handle_eoi(&mut self, write: bool, value: &mut u64) -> bool
+fn log_crash_message(gpa: u64, length: u64)
+{
+	if length > MAX_CRASH_MESSAGE_LENGTH as u64
 	{
-		if write
-		{
-			// FIXME: Check if it's APIC or x2APIC.
-			wrmsr(MSR_X2APIC_EOI, *value);
-		}
-		// This synthetic MSR is write-only.
-		write
+		warn!("Crash message is too long ({length} bytes)!");
+		return;
 	}
-
-	pub(crate) fn handle_icr(&mut self, write: bool, value: &mut u64) -> bool
+	let mut buffer = [0u8; MAX_CRASH_MESSAGE_LENGTH];
+	let message = &mut buffer[..length as usize];
+	// The message may span over two pages. Copy it page by page.
+	let mut copied = 0;
+	while copied < message.len()
 	{
-		if write
+		let pa = gpa + copied as u64;
+		let size = (PAGE_4KB_SIZE - page_4kb_offset(pa) as usize).min(message.len() - copied);
+		// FIXME: Use vcpu's read_gpa method to read memory.
+		let virt: *const u8 = unsafe { noir_find_virt_by_phys(pa) }.cast();
+		if virt.is_null()
 		{
-			let hi = (*value >> 32) as u32;
-			let lo = *value as u32;
-			trace!("Issuing IPI with ICR-HI=0x{hi:X}, ICR-LO=0x{lo:X}...");
-			self.inform_apic_icr(lo, hi);
-		}
-		else
-		{
-			// FIXME: Check if it's APIC or x2APIC
-			*value = rdmsr(MSR_X2APIC_ICR);
-		}
-		true
-	}
-
-	pub(crate) fn handle_tpr(&mut self, write: bool, value: &mut u64) -> bool
-	{
-		// Synthetic TPR has the same structure as CR8, so just simply forward the access to cr8 register.
-		if write
-		{
-			trace!("Raising cr8 to {value}...");
-			write_cr8(*value);
-		}
-		else
-		{
-			*value = read_cr8();
-		}
-		true
-	}
-
-	pub(crate) fn handle_crash_param<const N: usize>(&mut self, write: bool, value: &mut u64) -> bool
-	{
-		if write
-		{
-			self.crash_params[N] = *value;
-		}
-		else
-		{
-			*value = self.crash_params[N];
-		}
-		true
-	}
-
-	pub(crate) fn handle_crash_ctl(&mut self, write: bool, value: &mut u64) -> bool
-	{
-		if write
-		{
-			let ctl = CrashControl::from_bits(*value);
-			if ctl.crash_notify()
-			{
-				let [p0, p1, p2, p3, p4] = self.crash_params;
-				error!("Guest reported a crash on vCPU {}!", self.get_vp_index());
-				error!("P0=0x{p0:016X}, P1=0x{p1:016X}, P2=0x{p2:016X}, P3=0x{p3:016X}, P4=0x{p4:016X}");
-				if ctl.crash_message()
-				{
-					// P3 is the guest-physical address of the message. P4 is the length of the message.
-					self.log_crash_message(p3, p4);
-				}
-			}
-		}
-		else
-		{
-			// Report the supported crash actions.
-			*value = CrashControl::new().with_crash_message(true).with_crash_notify(true).into_bits();
-		}
-		true
-	}
-
-	fn log_crash_message(&self, gpa: u64, length: u64)
-	{
-		if length > MAX_CRASH_MESSAGE_LENGTH as u64
-		{
-			warn!("Crash message is too long ({length} bytes)!");
+			warn!("Crash message at 0x{pa:X} is not accessible!");
 			return;
 		}
-		let mut buffer = [0u8; MAX_CRASH_MESSAGE_LENGTH];
-		let message = &mut buffer[..length as usize];
-		// The message may span over two pages. Copy it page by page.
-		let mut copied = 0;
-		while copied < message.len()
-		{
-			let pa = gpa + copied as u64;
-			let size = (PAGE_4KB_SIZE - page_4kb_offset(pa) as usize).min(message.len() - copied);
-			// FIXME: Use vcpu's read_gpa method to read memory.
-			let virt: *const u8 = unsafe { noir_find_virt_by_phys(pa) }.cast();
-			if virt.is_null()
-			{
-				warn!("Crash message at 0x{pa:X} is not accessible!");
-				return;
-			}
-			message[copied..copied + size].copy_from_slice(unsafe { slice::from_raw_parts(virt, size) });
-			copied += size;
-		}
-		let message = String::from_utf8_lossy(message);
-		error!("Crash message: {}", message.trim_end_matches('\0'));
+		message[copied..copied + size].copy_from_slice(unsafe { slice::from_raw_parts(virt, size) });
+		copied += size;
 	}
+	let message = String::from_utf8_lossy(message);
+	error!("Crash message: {}", message.trim_end_matches('\0'));
 }
 
 /// The maximum length of guest crash message is 4096 bytes.

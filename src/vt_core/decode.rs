@@ -25,7 +25,7 @@ use crate::{
 		msr::MsrHandlerOps,
 	},
 	disasm::emulator::EmulatorOps,
-	mshv_core::MshvVcpuContext,
+	mshv_core::MshvVcpuOps,
 	vt_core::{VtHypervisor, VtVcpu, ia32::msr::MSR_MISC_ENABLE, vmcs::*},
 	xpf_core::{
 		asm::{
@@ -170,9 +170,9 @@ impl CpuidHandlerOps for VtVcpu
 
 impl MsrHandlerOps for VtVcpu
 {
-	fn mshv_context(&mut self) -> Option<&mut MshvVcpuContext>
+	fn mshv_vcpu(&mut self) -> Option<&mut dyn MshvVcpuOps>
 	{
-		Some(&mut self.mshv_ctxt)
+		Some(self)
 	}
 
 	fn host_ipi(&self) -> Option<&dyn IpiVcpu>

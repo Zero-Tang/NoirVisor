@@ -185,7 +185,7 @@ impl Default for VtVcpu
 			apic_id: 0,
 			x2apic_id: 0,
 			host_cpu: HostProcessor::default(),
-			mshv_ctxt: MshvVcpuContext::new(&VT_MSHV_VCPU_OPS),
+			mshv_ctxt: MshvVcpuContext::default(),
 			msr_auto_host: [VmxMsrAutoItem::default(); 5],
 			msr_auto_guest: [VmxMsrAutoItem::default(); 5],
 			cached_ctxt: CachedExitContext::default(),
@@ -213,33 +213,35 @@ unsafe extern "C" fn nvc_vt_subvert_processor_i(vcpu: *mut VtVcpu, gsp: usize, g
 	unsafe { (*vcpu).subvert_i(gsp, gssp) }
 }
 
-static VT_MSHV_VCPU_OPS: MshvVcpuOps =
-	MshvVcpuOps { inform_apic_icr: VtVcpu::inform_apic_icr, in_long_mode: VtVcpu::in_long_mode, get_vp_index: VtVcpu::get_vp_index };
-
-impl VtVcpu
+impl MshvVcpuOps for VtVcpu
 {
-	unsafe fn inform_apic_icr(vcpu: *mut c_void, icr_lo: u32, icr_hi: u32)
+	fn mshv_context(&mut self) -> &mut MshvVcpuContext
 	{
-		let vcpu: &mut Self = unsafe { &mut *vcpu.cast() };
+		&mut self.mshv_ctxt
+	}
+
+	fn inform_apic_icr(&mut self, icr_lo: u32, icr_hi: u32)
+	{
 		// INIT and Startup-IPI must go through the filter.
-		if !vcpu.filter_icr(icr_lo, icr_hi)
+		if !self.filter_icr(icr_lo, icr_hi)
 		{
 			lapic_write_icr(icr_lo, icr_hi);
 		}
 	}
 
-	fn in_long_mode(vcpu: *const c_void) -> bool
+	fn in_long_mode(&self) -> bool
 	{
-		let vcpu: &Self = unsafe { &*vcpu.cast() };
-		vcpu.get_current_bitness() == 64
+		self.get_current_bitness() == 64
 	}
 
-	fn get_vp_index(vcpu: *const c_void) -> u32
+	fn get_vp_index(&self) -> u32
 	{
-		let vcpu: &Self = unsafe { &*vcpu.cast() };
-		vcpu.vcpu_id
+		self.vcpu_id
 	}
+}
 
+impl VtVcpu
+{
 	#[inline(always)]
 	pub fn get_stack_top<'a>(&self) -> &'a VtStackTop
 	{
@@ -557,7 +559,6 @@ impl VtVcpu
 	fn subvert_i(&mut self, gsp: usize, gssp: usize)
 	{
 		let state = ProcessorState::new();
-		self.mshv_ctxt.root = (&raw mut *self).cast();
 		// Setup APIC ID.
 		let cpu_feat_id = StandardProcessorFeatureIdentifiers::cpuid();
 		let ext_topo_enum: ExtendedTopologyEnumeration<0> = ExtendedTopologyEnumeration::cpuid();

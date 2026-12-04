@@ -173,36 +173,35 @@ pub struct SvmVcpu
 	pub nmi_singlestep: Option<bool>,
 }
 
-static SVM_MSHV_VCPU_OPS: MshvVcpuOps = MshvVcpuOps {
-	inform_apic_icr: SvmVcpu::inform_apic_icr,
-	in_long_mode: SvmVcpu::in_long_mode,
-	get_vp_index: SvmVcpu::get_vp_index,
-};
-
-impl SvmVcpu
+impl MshvVcpuOps for SvmVcpu
 {
-	unsafe fn inform_apic_icr(vcpu: *mut c_void, icr_lo: u32, icr_hi: u32)
+	fn mshv_context(&mut self) -> &mut MshvVcpuContext
 	{
-		let vcpu: &mut Self = unsafe { &mut *vcpu.cast() };
+		&mut self.mshv_ctxt
+	}
+
+	fn inform_apic_icr(&mut self, icr_lo: u32, icr_hi: u32)
+	{
 		// INIT and Startup-IPI must go through the filter.
-		if !vcpu.filter_icr(icr_lo, icr_hi)
+		if !self.filter_icr(icr_lo, icr_hi)
 		{
 			lapic_write_icr(icr_lo, icr_hi);
 		}
 	}
 
-	fn in_long_mode(vcpu: *const c_void) -> bool
+	fn in_long_mode(&self) -> bool
 	{
-		let vcpu: &Self = unsafe { &*vcpu.cast() };
-		vcpu.get_current_bitness() == 64
+		self.get_current_bitness() == 64
 	}
 
-	fn get_vp_index(vcpu: *const c_void) -> u32
+	fn get_vp_index(&self) -> u32
 	{
-		let vcpu: &Self = unsafe { &*vcpu.cast() };
-		vcpu.vcpu_id
+		self.vcpu_id
 	}
+}
 
+impl SvmVcpu
+{
 	fn new() -> Self
 	{
 		Self {
@@ -218,7 +217,7 @@ impl SvmVcpu
 			x2apic_id: 0,
 			cpuid_fms: 0,
 			host_cpu: HostProcessor::default(),
-			mshv_ctxt: MshvVcpuContext::new(&SVM_MSHV_VCPU_OPS),
+			mshv_ctxt: MshvVcpuContext::default(),
 			nested_hvm: SvmNestedVcpu { ignne: 0, hsave_pa: 0, vmcr: 0, svm_key: 0 },
 			under_hvm: false,
 			flags: SvmVcpuFlags::new(),
@@ -285,7 +284,6 @@ impl SvmVcpu
 		unsafe {
 			let stack: &mut SvmStackTop =
 				&mut *self.hv_stack.descriptor.virt.byte_add(HYPERVISOR_STACK_SIZE - size_of::<SvmStackTop>()).cast();
-			self.mshv_ctxt.root = (&raw mut *self).cast();
 			// Setup supported features.
 			self.svm_feats = SvmFeatureIdentifier::cpuid();
 			let hv = self.hypervisor as *mut SvmHypervisor;

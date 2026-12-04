@@ -10,52 +10,40 @@
  * or fitness for a particular purpose, etc.).
  */
 
-use core::{ffi::c_void, ptr::null_mut};
-
 pub mod cpuid;
 pub mod hvcall;
 pub mod msr;
 
-pub struct MshvVcpuOps
+/// ## `MshvVcpuOps` trait
+/// The vCPU operations required by the Microsoft TLFS emulation.
+pub trait MshvVcpuOps
 {
-	pub inform_apic_icr: unsafe fn(vcpu: *mut c_void, icr_lo: u32, icr_hi: u32),
-	pub in_long_mode: fn(vcpu: *const c_void) -> bool,
-	pub get_vp_index: fn(vcpu: *const c_void) -> u32,
+	/// ## `mshv_context` method
+	/// Returns the Microsoft TLFS context of the vCPU.
+	fn mshv_context(&mut self) -> &mut MshvVcpuContext;
+
+	/// ## `inform_apic_icr` method
+	/// Sends an IPI on behalf of the guest, as if the guest wrote `icr_hi:icr_lo` into the ICR of the Local APIC.
+	fn inform_apic_icr(&mut self, icr_lo: u32, icr_hi: u32);
+
+	/// ## `in_long_mode` method
+	/// Checks if the guest is executing 64-bit code.
+	fn in_long_mode(&self) -> bool;
+
+	/// ## `get_vp_index` method
+	/// Returns the virtual processor index of the vCPU.
+	fn get_vp_index(&self) -> u32;
 }
+
+/// ## `MshvVcpuContext` structure
+/// The per-vCPU state of the Microsoft TLFS synthetic MSRs.
+#[derive(Default)]
 pub struct MshvVcpuContext
 {
-	pub root: *mut c_void,
 	pub hypercall_gpfn: u64,
 	pub guest_os_id: u64,
 	/// Guest crash parameters `HV_X64_MSR_CRASH_P0` - `HV_X64_MSR_CRASH_P4`.
 	pub crash_params: [u64; 5],
-	pub ops: &'static MshvVcpuOps,
-}
-
-impl MshvVcpuContext
-{
-	pub const fn new(ops: &'static MshvVcpuOps) -> Self
-	{
-		Self { root: null_mut(), hypercall_gpfn: 0, guest_os_id: 0, crash_params: [0; 5], ops }
-	}
-
-	pub fn inform_apic_icr(&mut self, icr_lo: u32, icr_hi: u32)
-	{
-		unsafe {
-			let f = self.ops.inform_apic_icr;
-			f(self.root, icr_lo, icr_hi);
-		}
-	}
-
-	pub fn in_long_mode(&self) -> bool
-	{
-		(self.ops.in_long_mode)(self.root)
-	}
-
-	pub fn get_vp_index(&self) -> u32
-	{
-		(self.ops.get_vp_index)(self.root)
-	}
 }
 
 #[allow(dead_code)]
