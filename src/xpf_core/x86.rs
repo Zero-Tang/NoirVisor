@@ -2438,15 +2438,22 @@ pub mod msr
 {
 	use bitfield_struct::bitfield;
 
+	pub const MSR_MC_ADDR: u32 = 0x0;
+	pub const MSR_MC_TYPE: u32 = 0x1;
 	pub const MSR_TSC: u32 = 0x10;
 	pub const MSR_APIC_BASE: u32 = 0x1B;
 	pub const MSR_SPEC_CTRL: u32 = 0x48;
 	pub const MSR_PRED_CMD: u32 = 0x49;
+	pub const MSR_MPERF: u32 = 0xE7;
+	pub const MSR_APERF: u32 = 0xE8;
 	pub const MSR_MTRR_CAP: u32 = 0xFE;
 	pub const MSR_SYSENTER_CS: u32 = 0x174;
 	pub const MSR_SYSENTER_ESP: u32 = 0x175;
 	pub const MSR_SYSENTER_EIP: u32 = 0x176;
+	pub const MSR_MCG_CAP: u32 = 0x179;
+	pub const MSR_MCG_CTL: u32 = 0x17B;
 	pub const MSR_DEBUG_CONTROL: u32 = 0x1D9;
+	pub const MSR_LAST_EXCEPTION_TO_IP: u32 = 0x1DE;
 	pub const MSR_SMRR_PHYS_BASE: u32 = 0x1F2;
 	pub const MSR_SMRR_PHYS_MASK: u32 = 0x1F3;
 	pub const MSR_MTRR_PHYS_BASE0: u32 = 0x200;
@@ -2478,6 +2485,8 @@ pub mod msr
 	pub const MSR_MTRR_FIX4K_F8000: u32 = 0x26F;
 	pub const MSR_PAT: u32 = 0x277;
 	pub const MSR_MTRR_DEF_TYPE: u32 = 0x2FF;
+	pub const MSR_MC0_CTL: u32 = 0x400;
+	pub const MSR_MC31_MISC: u32 = 0x47F;
 	pub const MSR_U_CET: u32 = 0x6A0;
 	pub const MSR_S_CET: u32 = 0x6A2;
 	pub const MSR_PL0_SSP: u32 = 0x6A4;
@@ -2524,6 +2533,7 @@ pub mod msr
 	pub const MSR_FS_BASE: u32 = 0xC0000100;
 	pub const MSR_GS_BASE: u32 = 0xC0000101;
 	pub const MSR_KERNEL_GS_BASE: u32 = 0xC0000102;
+	pub const MSR_TSC_AUX: u32 = 0xC0000103;
 
 	#[bitfield(u64)]
 	pub struct Efer

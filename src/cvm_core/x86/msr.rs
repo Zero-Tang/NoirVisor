@@ -13,6 +13,7 @@
 use core::cmp::Ordering;
 
 use log::warn;
+use static_collections::bitmap::RefBitmap;
 
 use crate::{
 	disasm::emulator::EmulatorOps,
@@ -100,6 +101,9 @@ pub trait MsrHandlerOps: EmulatorOps
 		/// ## `handle_kgsbase` method
 		/// Handles `KernelGSBase` MSR.
 		handle_kgsbase => MSR_KERNEL_GS_BASE;
+		/// ## `handle_hwcr` method
+		/// Handles AMD `HWCR` MSR.
+		handle_hwcr => MSR_HWCR;
 		/// ## `handle_tsc_ratio` method
 		/// Handles AMD-V `TSC_RATIO` MSR.
 		handle_tsc_ratio => MSR_TSC_RATIO;
@@ -247,7 +251,7 @@ impl MsrHandlerGroup
 }
 
 /// MSR handlers are scattered in groups. This 2D array is sorted by the starting MSR index of each group.
-static MSR_HANDLER_GROUPS: [MsrHandlerGroup; 12] = [
+static MSR_HANDLER_GROUPS: [MsrHandlerGroup; 13] = [
 	MsrHandlerGroup { start: MSR_APIC_BASE, group: &[handle_apic_base] },
 	MsrHandlerGroup { start: MSR_BIOS_UPDATE_TRIGGER, group: &[<dyn MsrHandlerOps>::handle_bios_trig] },
 	MsrHandlerGroup {
@@ -298,6 +302,7 @@ static MSR_HANDLER_GROUPS: [MsrHandlerGroup; 12] = [
 		],
 	},
 	MsrHandlerGroup { start: MSR_KERNEL_GS_BASE, group: &[<dyn MsrHandlerOps>::handle_kgsbase] },
+	MsrHandlerGroup { start: MSR_HWCR, group: &[<dyn MsrHandlerOps>::handle_hwcr] },
 	MsrHandlerGroup { start: MSR_TSC_RATIO, group: &[<dyn MsrHandlerOps>::handle_tsc_ratio] },
 	MsrHandlerGroup {
 		start: MSR_VMCR,
@@ -356,6 +361,106 @@ pub fn handle_msr(vcpu: &mut (dyn MsrHandlerOps + 'static), index: u32, write: b
 			let op = if write { "wrmsr" } else { "rdmsr" };
 			warn!("Unexpected {op} is intercepted! Index=0x{index:X}. Injecting #GP(0)...");
 			false
+		}
+	}
+}
+
+/// ## `MsrPassThrough` structure
+/// A range of MSRs (`first` to `last`, inclusive) whose reads and/or writes are not intercepted. \
+/// Both AMD-V and Intel VT-x intercept every MSR access of the subverted host, except the ones in a whitelist of this structure.
+pub struct MsrPassThrough
+{
+	first: u32,
+	last: u32,
+	read: bool,
+	write: bool,
+}
+
+/// Pass through both reads and writes of MSRs from `first` to `last`.
+pub const fn both(first: u32, last: u32) -> MsrPassThrough
+{
+	MsrPassThrough { first, last, read: true, write: true }
+}
+
+/// Pass through reads of MSRs from `first` to `last`. Writes are intercepted.
+pub const fn read(first: u32, last: u32) -> MsrPassThrough
+{
+	MsrPassThrough { first, last, read: true, write: false }
+}
+
+/// ## `passes_through` function
+/// Checks if reads (if `write` is false) or writes (if `write` is true) of MSR `index` are whitelisted.
+pub const fn passes_through(whitelist: &[MsrPassThrough], index: u32, write: bool) -> bool
+{
+	let mut i = 0;
+	while i < whitelist.len()
+	{
+		let e = &whitelist[i];
+		if index >= e.first && index <= e.last && if write { e.write } else { e.read }
+		{
+			return true;
+		}
+		i += 1;
+	}
+	false
+}
+
+/// ## `intercepted_by_design` function
+/// Checks that none of the MSRs in `both` is whitelisted, and that writes to none of the MSRs in `write` are whitelisted. \
+/// Use this function to verify at compile time that the MSRs virtualized by NoirVisor are not whitelisted by mistake.
+pub const fn intercepted_by_design(whitelist: &[MsrPassThrough], both: &[u32], write: &[u32]) -> bool
+{
+	let mut i = 0;
+	while i < both.len()
+	{
+		if passes_through(whitelist, both[i], false) || passes_through(whitelist, both[i], true)
+		{
+			return false;
+		}
+		i += 1;
+	}
+	i = 0;
+	while i < write.len()
+	{
+		if passes_through(whitelist, write[i], true)
+		{
+			return false;
+		}
+		i += 1;
+	}
+	true
+}
+
+/// ## `apply_msr_whitelist` function
+/// Clears the interception bits of whitelisted MSRs in the MSR bitmap. \
+/// `bit_of` locates the interception bit of reads (if `write` is false) or writes (if `write` is true) of an MSR.
+/// It returns `None` if the MSR is not covered by the MSR bitmap. \
+/// The MSR bitmap must have been filled with ones (i.e.: intercept everything) before calling this function.
+pub fn apply_msr_whitelist<const N: usize>(
+	whitelist: &[MsrPassThrough],
+	bitmap: &mut RefBitmap<N>,
+	bit_of: impl Fn(u32, bool) -> Option<u32>,
+)
+{
+	for e in whitelist
+	{
+		for index in e.first..=e.last
+		{
+			for (write, pass) in [(false, e.read), (true, e.write)]
+			{
+				if !pass
+				{
+					continue;
+				}
+				match bit_of(index, write)
+				{
+					Some(bit) =>
+					{
+						let _ = bitmap.assign(bit as usize, false);
+					}
+					None => warn!("MSR 0x{index:X} is not covered by the MSR bitmap!"),
+				}
+			}
 		}
 	}
 }

@@ -165,6 +165,32 @@ impl MsrHandlerOps for SvmVcpu
 		true
 	}
 
+	fn handle_hwcr(&mut self, write: bool, value: &mut u64) -> bool
+	{
+		let current = rdmsr(MSR_HWCR);
+		if !write
+		{
+			// Reads are not intercepted. Handle them anyway for completeness.
+			*value = current;
+			return true;
+		}
+		// The guest may only change the bits that are safe to pass through.
+		// Other bits (e.g.: CpuidUserDis, whose feature is not passed through in cpuid) must stay intact.
+		const PASS_THRU_BITS: Hwcr =
+			Hwcr::new().with_mc_status_wr_en(true).with_cpb_dis(true).with_eff_freq_cnt_mwait(true).with_ir_perf_en(true);
+		let filtered = (*value ^ current) & !PASS_THRU_BITS.into_bits();
+		if filtered != 0
+		{
+			warn!("Guest attempted to change filtered HWCR bits! Bits=0x{filtered:X}. Injecting #GP(0)...");
+			false
+		}
+		else
+		{
+			wrmsr(MSR_HWCR, *value);
+			true
+		}
+	}
+
 	fn handle_tsc_ratio(&mut self, write: bool, _value: &mut u64) -> bool
 	{
 		// TSC Ratio is not supported.

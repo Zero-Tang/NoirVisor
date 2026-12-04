@@ -41,6 +41,7 @@ use amd64::{cpuid::*, msr::*};
 use custom::{SvmCustomVm, SvmCvHostVcpuState};
 use decode::SoftwareDecodeAssistOps;
 use mshv_core::{MshvVcpuContext, MshvVcpuOps};
+use msrpm::apply_msr_whitelist;
 use npt::SvmNptManager;
 use vmcb::*;
 use xpf_core::{
@@ -67,6 +68,7 @@ mod decode;
 mod exit;
 mod hvcall;
 mod ipi;
+mod msrpm;
 mod npt;
 #[allow(dead_code)]
 mod vmcb;
@@ -663,39 +665,12 @@ impl HypervisorEssentials for SvmHypervisor
 			Some(md) =>
 			{
 				self.msrpm = md;
+				// The MSR Permission Map is a whitelist: intercept every MSR, except the whitelisted ones.
+				unsafe {
+					memset(self.msrpm.virt, 0xFF, page_4kb_mult(2));
+				}
 				let msrpm: &mut RefBitmap<65536> = unsafe { RefBitmap::from_raw_mut_ptr(self.msrpm.virt.cast()) };
-				// Setup basic interceptions to MSRs that may interfere with SVM normal operations.
-				// This is also for nested virtualization.
-				let mut set_interception = |index: u32, read: bool, write: bool| {
-					let base = match index
-					{
-						0..0x2000 => Some((index << 1) as usize),
-						0xC0000000..0xC0002000 => Some(((index - 0xC0000000) << 1) as usize + 0x4000),
-						0xC0010000..0xC0012000 => Some(((index - 0xC0010000) << 1) as usize + 0x8000),
-						_ => None,
-					};
-					match base
-					{
-						Some(i) =>
-						{
-							let _ = msrpm.assign(i, read);
-							let _ = msrpm.assign(i + 1, write);
-						}
-						None => warn!("MSR 0x{index:X} is invalid!"),
-					}
-				};
-				set_interception(MSR_APIC_BASE, false, true);
-				// Filter INIT and Startup-IPI sent in x2APIC mode.
-				set_interception(MSR_X2APIC_ICR, false, true);
-				set_interception(MSR_EFER, true, true);
-				set_interception(MSR_TSC_RATIO, true, true);
-				set_interception(MSR_VMCR, true, true);
-				set_interception(MSR_IGNNE, true, true);
-				set_interception(MSR_SMM_CTRL, true, true);
-				set_interception(MSR_HSAVE_PA, true, true);
-				// There is no need to intercept read because the processor will always return zero on reads.
-				set_interception(MSR_SVM_KEY, false, true);
-				set_interception(MSR_SMM_KEY, false, true);
+				apply_msr_whitelist(msrpm);
 			}
 			None => fail_cleanup!("Failed to allocate MSR Permission-Map!"),
 		}

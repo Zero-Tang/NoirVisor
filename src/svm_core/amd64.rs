@@ -126,13 +126,50 @@ pub mod msr
 {
 	use bitfield_struct::bitfield;
 
+	pub const MSR_PATCH_LEVEL: u32 = 0x8B;
+	pub const MSR_MPERF_READ_ONLY: u32 = 0xC00000E7;
+	pub const MSR_IRPERF: u32 = 0xC00000E9;
+	pub const MSR_PERF_CNTR_GLOBAL_STATUS: u32 = 0xC0000300;
+	pub const MSR_PERF_CNTR_GLOBAL_STATUS_CLR: u32 = 0xC0000302;
+	pub const MSR_MC4_MISC1: u32 = 0xC0000408;
+	pub const MSR_MCA_INTR_CFG: u32 = 0xC0000410;
+	pub const MSR_PERF_LEGACY_CTL0: u32 = 0xC0010000;
+	pub const MSR_PERF_LEGACY_CTR3: u32 = 0xC0010007;
+	pub const MSR_SYSCFG: u32 = 0xC0010010;
 	pub const MSR_HWCR: u32 = 0xC0010015;
+	pub const MSR_TOP_MEM: u32 = 0xC001001A;
+	pub const MSR_TOP_MEM2: u32 = 0xC001001D;
+	pub const MSR_NB_CFG: u32 = 0xC001001F;
+	pub const MSR_PATCH_LOADER: u32 = 0xC0010020;
+	pub const MSR_MCA_CTL_MASK0: u32 = 0xC0010044;
+	pub const MSR_MCA_CTL_MASK7: u32 = 0xC001004B;
+	pub const MSR_MMIO_CFG_BASE: u32 = 0xC0010058;
+	pub const MSR_CSTATE_BASE_ADDR: u32 = 0xC0010073;
+	pub const MSR_OSVW_ID_LENGTH: u32 = 0xC0010140;
+	pub const MSR_OSVW_STATUS: u32 = 0xC0010141;
+	pub const MSR_PERF_CTL0: u32 = 0xC0010200;
+	pub const MSR_PERF_CTR5: u32 = 0xC001020B;
+	pub const MSR_L3_PERF_CTL0: u32 = 0xC0010230;
+	pub const MSR_DF_PERF_CTR3: u32 = 0xC001024F;
+	pub const MSR_RAPL_PWR_UNIT: u32 = 0xC0010299;
+	pub const MSR_PKG_ENERGY_STAT: u32 = 0xC001029B;
+	pub const MSR_CPPC_CAP1: u32 = 0xC00102B0;
+	pub const MSR_CPPC_STATUS: u32 = 0xC00102B4;
+	pub const MSR_PPIN_CTL: u32 = 0xC00102F0;
+	pub const MSR_PPIN: u32 = 0xC00102F1;
+	pub const MSR_CPUID_7_FEATURES: u32 = 0xC0011002;
+	pub const MSR_CPUID_EXT_FEATURES: u32 = 0xC0011005;
+	pub const MSR_DR1_ADDR_MASK: u32 = 0xC0011019;
+	pub const MSR_DR3_ADDR_MASK: u32 = 0xC001101B;
+	pub const MSR_LS_CFG: u32 = 0xC0011020;
+	pub const MSR_IBS_BR_TARGET: u32 = 0xC001103A;
 
 	// SVM/SMM-related MSRs
 	pub const MSR_SMI_TRIG_IO_CYCLE: u32 = 0xC0010056;
 	pub const MSR_PSTATE_CURRENT_LIMIT: u32 = 0xC0010061;
 	pub const MSR_PSTATE_CONTROL: u32 = 0xC0010062;
 	pub const MSR_PSTATE_STATUS: u32 = 0xC0010063;
+	pub const MSR_PSTATE_DEF7: u32 = 0xC001006B;
 	pub const MSR_TSC_RATIO: u32 = 0xC0010104;
 	pub const MSR_SMBASE: u32 = 0xC0010111;
 	pub const MSR_SMM_ADDR: u32 = 0xC0010112;
@@ -169,6 +206,28 @@ pub mod msr
 		pub svmdis: bool,
 		#[bits(59)]
 		rsvd: u64,
+	}
+
+	// Hardware Configuration Register Flags
+	// Only the bits referenced by NoirVisor are named.
+	#[bitfield(u64)]
+	pub struct Hwcr
+	{
+		#[bits(18)]
+		__: u64,
+		pub mc_status_wr_en: bool,
+		#[bits(6)]
+		__: u64,
+		pub cpb_dis: bool,
+		pub eff_freq_cnt_mwait: bool,
+		#[bits(3)]
+		__: u64,
+		pub ir_perf_en: bool,
+		#[bits(4)]
+		__: u64,
+		pub cpuid_user_dis: bool,
+		#[bits(28)]
+		__: u64,
 	}
 
 	// SMM Control Register Flags
