@@ -17,6 +17,8 @@ use core::{
 	sync::atomic::{AtomicU64, Ordering},
 };
 
+use log::debug;
+
 use crate::{
 	cvm_core::x86::{
 		cpuid::{CpuidHandlerOps, StaticCpuidData},
@@ -24,11 +26,15 @@ use crate::{
 	},
 	disasm::emulator::EmulatorOps,
 	mshv_core::MshvVcpuContext,
-	vt_core::{VtHypervisor, VtVcpu, vmcs::*},
+	vt_core::{VtHypervisor, VtVcpu, ia32::msr::MSR_MISC_ENABLE, vmcs::*},
 	xpf_core::{
-		asm::vt::{vmread16, vmread32, vmread64, vmreadptr, vmwrite16},
+		asm::{
+			msr::{rdmsr, wrmsr},
+			vt::{vmread16, vmread32, vmread64, vmreadptr, vmwrite16},
+		},
 		hv_host::x86::ipi::IpiVcpu,
 		x86::{
+			cpuid::{CpuidLeaf, StandardProcessorFeatureIdentifiers},
 			crdr::{Cr0, Cr4, Xcr0},
 			msr::Efer,
 		},
@@ -184,6 +190,42 @@ impl MsrHandlerOps for VtVcpu
 			*value = u64::MAX;
 		}
 		// Writes are simply ignored.
+		true
+	}
+
+	fn handle_misc_enable(&mut self, write: bool, value: &mut u64) -> bool
+	{
+		let current = rdmsr(MSR_MISC_ENABLE);
+		if !write
+		{
+			// Reads are not intercepted. Handle them anyway for completeness.
+			*value = current;
+			return true;
+		}
+		// Most bits are read-only or model-specific. Writing a reserved bit would cause #GP in the host,
+		// so only the architectural bits that are safe for the host can be changed. Other bits are kept intact.
+		// Limit-CPUID-Maxval (bit 22) and XD-Bit-Disable (bit 34) may only be cleared:
+		// setting them would hide CPUID leaves from NoirVisor and break the NX bits in the host's page tables.
+		const FAST_STRINGS: u64 = 1 << 0;
+		const EIST_ENABLE: u64 = 1 << 16;
+		const LIMIT_CPUID_MAXVAL: u64 = 1 << 22;
+		const XD_BIT_DISABLE: u64 = 1 << 34;
+		let mut changeable = FAST_STRINGS;
+		if StandardProcessorFeatureIdentifiers::cpuid().eist()
+		{
+			changeable |= EIST_ENABLE;
+		}
+		changeable |= current & (LIMIT_CPUID_MAXVAL | XD_BIT_DISABLE);
+		let new = (current & !changeable) | (*value & changeable);
+		let ignored = (*value ^ new) & !changeable;
+		if ignored != 0
+		{
+			debug!("Ignoring changes to IA32_MISC_ENABLE bits 0x{ignored:X}...");
+		}
+		if new != current
+		{
+			wrmsr(MSR_MISC_ENABLE, new);
+		}
 		true
 	}
 }

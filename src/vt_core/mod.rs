@@ -30,6 +30,7 @@ use drv_core::{
 use ept::VtEptManager;
 use ia32::msr::*;
 use mshv_core::{MshvVcpuContext, MshvVcpuOps};
+use msr_bitmap::apply_msr_whitelist;
 use vmcs::*;
 use xpf_core::{
 	asm::{crdr::*, msr::*, seg::*, vt::*},
@@ -47,7 +48,7 @@ use xpf_core::{
 		crdr::*,
 		descriptors::{SELECTOR_RPLTI_MASK, SegmentFlags},
 		interrupts::InterruptStackFrameWithErrorCode,
-		msr::{MSR_APIC_BASE, MSR_CSTAR, MSR_KERNEL_GS_BASE, MSR_LSTAR, MSR_SFMASK, MSR_STAR, MSR_X2APIC_ICR},
+		msr::{MSR_APIC_BASE, MSR_CSTAR, MSR_KERNEL_GS_BASE, MSR_LSTAR, MSR_SFMASK, MSR_STAR},
 		xstate::BoxedXState,
 	},
 };
@@ -65,6 +66,7 @@ mod ept;
 mod exit;
 mod hvcall;
 mod ipi;
+mod msr_bitmap;
 
 #[bitfield(u32)]
 pub struct VtStackContextFlags
@@ -349,6 +351,8 @@ impl VtVcpu
 		vmwriteptr(HOST_CR3, unsafe { (*hv).host.paging.cr3.phys } as usize);
 		vmwriteptr(HOST_CR4, state.cr4);
 		vmwrite64(HOST_MSR_IA32_EFER, state.efer);
+		// The "load IA32_PAT" VM-Exit control is set, so the host PAT must be specified.
+		vmwrite64(HOST_MSR_IA32_PAT, state.pat);
 		// Host State Area - Stack Pointer, Instruction Pointer
 		vmwriteptr(HOST_RSP, self.hv_stack.high_va as usize + HYPERVISOR_STACK_SIZE - size_of::<VtStackTop>());
 		vmwriteptr(HOST_RIP, nvc_vt_exit_handler_a as *const c_void as usize);
@@ -893,59 +897,12 @@ impl HypervisorEssentials for VtHypervisor
 			Some(md) =>
 			{
 				self.msr_bitmap = md;
-				let set_interception = |index: u32, read: bool, write: bool| {
-					// Get bitmap position.
-					let i = if (0..0x2000).contains(&index)
-					{
-						index
-					}
-					else if (0xC0000000..0xC0002000).contains(&index)
-					{
-						index - 0xC0000000
-					}
-					else
-					{
-						warn!("MSR (0x{index:X}) can't be intercepted via bitmap!");
-						return;
-					} as usize;
-					let bmp_r: &mut RefBitmap<8192> = unsafe {
-						RefBitmap::from_raw_mut_ptr(self.msr_bitmap.virt.byte_add(if index >= 0xC0000000 { 0x400 } else { 0 }).cast())
-					};
-					let bmp_w: &mut RefBitmap<8192> = unsafe {
-						RefBitmap::from_raw_mut_ptr(
-							self.msr_bitmap.virt.byte_add(if index >= 0xC0000000 { 0xC00 } else { 0x800 }).cast(),
-						)
-					};
-					let _ = bmp_r.assign(i, read);
-					let _ = bmp_w.assign(i, write);
-				};
-				// Intercept accesses to the microcode updater.
-				set_interception(MSR_BIOS_UPDATE_TRIGGER, true, true);
-				// Track the mode of the Local APIC.
-				set_interception(MSR_APIC_BASE, false, true);
-				// Filter INIT and Startup-IPI sent in x2APIC mode.
-				set_interception(MSR_X2APIC_ICR, false, true);
-				// Intercept accesses to VMX MSRs.
-				set_interception(MSR_VMX_BASIC, true, false);
-				set_interception(MSR_VMX_PIN_BASED_CTLS, true, false);
-				set_interception(MSR_VMX_PROC_BASED_CTLS, true, false);
-				set_interception(MSR_VMX_EXIT_CTLS, true, false);
-				set_interception(MSR_VMX_ENTRY_CTLS, true, false);
-				set_interception(MSR_VMX_MISC, true, false);
-				set_interception(MSR_VMX_CR0_FIXED0, true, false);
-				set_interception(MSR_VMX_CR0_FIXED1, true, false);
-				set_interception(MSR_VMX_CR4_FIXED0, true, false);
-				set_interception(MSR_VMX_CR4_FIXED1, true, false);
-				set_interception(MSR_VMX_VMCS_ENUM, true, false);
-				set_interception(MSR_VMX_PROC_BASED_CTLS2, true, false);
-				set_interception(MSR_VMX_EPT_VPID_CAP, true, false);
-				set_interception(MSR_VMX_TRUE_PIN_BASED_CTLS, true, false);
-				set_interception(MSR_VMX_TRUE_PROC_BASED_CTLS, true, false);
-				set_interception(MSR_VMX_TRUE_EXIT_CTLS, true, false);
-				set_interception(MSR_VMX_TRUE_ENTRY_CTLS, true, false);
-				set_interception(MSR_VMX_VMFUNC, true, false);
-				set_interception(MSR_VMX_PROC_BASED_CTLS3, true, false);
-				set_interception(MSR_VMX_EXIT_CTLS2, true, false);
+				// The MSR-Bitmap is a whitelist: intercept every MSR, except the whitelisted ones.
+				unsafe {
+					memset(self.msr_bitmap.virt.cast(), 0xFF, page_4kb_mult(1));
+				}
+				let msr_bitmap: &mut RefBitmap<32768> = unsafe { RefBitmap::from_raw_mut_ptr(self.msr_bitmap.virt.cast()) };
+				apply_msr_whitelist(msr_bitmap);
 			}
 			None => fail_cleanup!("Failed to alloate MSR-Bitmap!"),
 		}

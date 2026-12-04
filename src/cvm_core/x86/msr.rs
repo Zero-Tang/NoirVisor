@@ -20,7 +20,7 @@ use crate::{
 	drv_core::lapic::{lapic_is_x2apic_mode, lapic_write_base},
 	mshv_core::{MshvVcpuContext, msr::*},
 	svm_core::amd64::msr::*,
-	vt_core::ia32::msr::MSR_BIOS_UPDATE_TRIGGER,
+	vt_core::ia32::msr::{MSR_BIOS_UPDATE_TRIGGER, MSR_MISC_ENABLE},
 	xpf_core::{
 		asm::msr::{rdmsr, wrmsr},
 		hv_host::x86::ipi::{IpiVcpu, filter_icr},
@@ -80,6 +80,9 @@ pub trait MsrHandlerOps: EmulatorOps
 		/// ## `handle_sysenter_eip` method
 		/// Handles `IA32_SYSENTER_EIP` MSR.
 		handle_sysenter_eip => MSR_SYSENTER_EIP;
+		/// ## `handle_misc_enable` method
+		/// Handles Intel `IA32_MISC_ENABLE` MSR.
+		handle_misc_enable => MSR_MISC_ENABLE;
 		/// ## `handle_pat` method
 		/// Handles `IA32_PAT` MSR.
 		handle_pat => MSR_PAT;
@@ -251,7 +254,7 @@ impl MsrHandlerGroup
 }
 
 /// MSR handlers are scattered in groups. This 2D array is sorted by the starting MSR index of each group.
-static MSR_HANDLER_GROUPS: [MsrHandlerGroup; 13] = [
+static MSR_HANDLER_GROUPS: [MsrHandlerGroup; 14] = [
 	MsrHandlerGroup { start: MSR_APIC_BASE, group: &[handle_apic_base] },
 	MsrHandlerGroup { start: MSR_BIOS_UPDATE_TRIGGER, group: &[<dyn MsrHandlerOps>::handle_bios_trig] },
 	MsrHandlerGroup {
@@ -262,6 +265,7 @@ static MSR_HANDLER_GROUPS: [MsrHandlerGroup; 13] = [
 			<dyn MsrHandlerOps>::handle_sysenter_eip,
 		],
 	},
+	MsrHandlerGroup { start: MSR_MISC_ENABLE, group: &[<dyn MsrHandlerOps>::handle_misc_enable] },
 	MsrHandlerGroup { start: MSR_PAT, group: &[<dyn MsrHandlerOps>::handle_pat] },
 	MsrHandlerGroup { start: MSR_X2APIC_ICR, group: &[handle_x2apic_icr] },
 	MsrHandlerGroup {
