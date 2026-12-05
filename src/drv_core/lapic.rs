@@ -246,6 +246,53 @@ pub fn lapic_write_icr(icr_lo: u32, icr_hi: u32)
 	}
 }
 
+/// ## `lapic_read_icr` function
+/// Read the Interrupt Command Register in the format of the current Local APIC mode. \
+/// Bits 63:32 are `icr_hi` and bits 31:0 are `icr_lo`. See `lapic_write_icr` for the format of `icr_hi`.
+pub fn lapic_read_icr() -> u64
+{
+	if lapic_is_x2apic_mode()
+	{
+		rdmsr(MSR_X2APIC_ICR)
+	}
+	else
+	{
+		let ops = lapic_ops();
+		((ops.read)(APIC_OFFSET_ICR_HI) as u64) << 32 | (ops.read)(APIC_OFFSET_ICR_LO) as u64
+	}
+}
+
+/// ## `lapic_is_valid_icr` function
+/// Check whether `icr` (in the format of `lapic_read_icr`) can be written into the Interrupt Command Register. \
+/// In x2APIC mode, writing reserved bits of the ICR causes `#GP`. In xAPIC mode, reserved bits are ignored.
+pub fn lapic_is_valid_icr(icr: u64) -> bool
+{
+	// Reserved bits in x2APIC mode: 12 (Delivery Status in xAPIC mode), 13, 16-17 and 20-31.
+	const X2APIC_ICR_RESERVED_BITS: u64 = 0xFFF33000;
+	!lapic_is_x2apic_mode() || icr & X2APIC_ICR_RESERVED_BITS == 0
+}
+
+/// ## `lapic_read_tpr` function
+/// Read the Task-Priority Register.
+pub fn lapic_read_tpr() -> u8
+{
+	(lapic_ops().read)(APIC_OFFSET_TPR) as u8
+}
+
+/// ## `lapic_write_tpr` function
+/// Write the Task-Priority Register.
+pub fn lapic_write_tpr(tpr: u8)
+{
+	(lapic_ops().write)(APIC_OFFSET_TPR, tpr as u32)
+}
+
+/// ## `lapic_is_enabled` function
+/// Check whether the Local APIC is globally enabled (i.e.: in either xAPIC or x2APIC mode).
+pub fn lapic_is_enabled() -> bool
+{
+	LAPIC_OPS.load(Ordering::Relaxed).cast_const() != &raw const DISABLED_OPS
+}
+
 /// ## `lapic_send_nmi` function
 /// Send an NMI to the processor whose APIC ID (or x2APIC ID in x2APIC mode) is `destination`.
 pub fn lapic_send_nmi(destination: u32)

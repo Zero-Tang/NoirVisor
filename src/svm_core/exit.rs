@@ -23,14 +23,13 @@ use npt::NptFaultCode;
 use xpf_core::{ci::is_ci_phys_page, x86::crdr::*};
 
 use crate::{
-	cvm_core::x86::cpuid::dispatch_cpuid_handler,
+	cvm_core::x86::{cpuid::dispatch_cpuid_handler, msr::handle_msr as handle_shared_msr},
 	drv_core::lapic::*,
 	svm_core::decode::dispatch_cvexit_decoder,
 	xpf_core::{allocator::is_allocated_page, intflt::InterruptDisposition},
 };
 
 use super::*;
-use mshv_core::msr::dispatch_mshv_msr_handler;
 
 // Place all VM-Exit handlers from the subverted host into this implementation!
 // Rules of thumb in implementing VM-Exit Handlers: Do not allocate memories from heap!
@@ -383,166 +382,21 @@ impl SvmVcpu
 		self.advance_rip();
 	}
 
-	/// # `handle_rdmsr`
-	/// Handles an incoming `rdmsr` on this vCPU.
-	/// Return `Some(u64)` if this `rdmsr` request should advance rip.
-	/// Return `None` if this `rdmsr` request failed. The caller should inject `#GP(0)`.
-	fn handle_rdmsr(&mut self, index: u32) -> Option<u64>
-	{
-		match index
-		{
-			(0x40000000..0x80000000) =>
-			{
-				let f = dispatch_mshv_msr_handler(index);
-				let mut r: u64 = 0;
-				if f(&mut self.mshv_ctxt, false, &mut r) { Some(r) } else { None }
-			}
-			MSR_EFER =>
-			{
-				// Read the EFER value from VMCB.
-				let mut v = self.read_efer();
-				// The SVME bit should be filtered.
-				v.set_svme(self.flags.svme());
-				Some(v.into_bits())
-			}
-			MSR_TSC_RATIO =>
-			{
-				error!("TSC Ratio rdmsr handler is not implemented!");
-				None
-			}
-			MSR_VMCR => Some(self.nested_hvm.vmcr),
-			MSR_IGNNE => Some(self.nested_hvm.ignne),
-			MSR_SMM_CTRL =>
-			{
-				error!("SMM_CTRL rdmsr handler is not implemented!");
-				None
-			}
-			MSR_HSAVE_PA => Some(self.nested_hvm.hsave_pa),
-			_ =>
-			{
-				warn!("Unexpected rdmsr is intercepted! Index=0x{index:X}. Injecting #GP(0)...");
-				None
-			}
-		}
-	}
-
-	/// # `handle_wrmsr`
-	/// Handles an incoming `wrmsr` on this vCPU.
-	/// Return `true` if this `wrmsr` request should advance rip.
-	/// Return `false` if this `wrmsr` request failed. The caller should inject `#GP(0)`.
-	fn handle_wrmsr(&mut self, index: u32, value: u64) -> bool
-	{
-		match index
-		{
-			MSR_APIC_BASE =>
-			{
-				// Track the mode of the Local APIC.
-				lapic_write_base(value)
-			}
-			MSR_X2APIC_ICR =>
-			{
-				// Writing reserved bits, or writing the ICR in non-x2APIC mode, would cause #GP.
-				const ICR_RESERVED_BITS: u64 = 0xFFF33000;
-				if !lapic_is_x2apic_mode() || value & ICR_RESERVED_BITS != 0
-				{
-					return false;
-				}
-				if !self.filter_icr(value as u32, (value >> 32) as u32)
-				{
-					wrmsr(MSR_X2APIC_ICR, value);
-				}
-				true
-			}
-			(0x40000000..0x80000000) =>
-			{
-				let mut v = value;
-				let f = dispatch_mshv_msr_handler(index);
-				f(&mut self.mshv_ctxt, true, &mut v)
-			}
-			MSR_EFER =>
-			{
-				let efer = Efer::from_bits(value);
-				self.flags.set_svme(efer.svme());
-				// SVME bit should always be set.
-				self.write_efer(efer.with_svme(true));
-				true
-			}
-			MSR_TSC_RATIO =>
-			{
-				// TSC Ratio is not supported.
-				false
-			}
-			MSR_VMCR =>
-			{
-				todo!("TODO: VMCR Emulation not implemented yet!");
-			}
-			MSR_IGNNE =>
-			{
-				// Only the lowest bit can be set to 1.
-				if (value & (u64::MAX - 1)) != 0
-				{
-					false
-				}
-				else
-				{
-					self.nested_hvm.ignne = value;
-					true
-				}
-			}
-			MSR_SMM_CTRL =>
-			{
-				error!("SMM_CTRL wrmsr handler is not implemented!");
-				false
-			}
-			MSR_HSAVE_PA =>
-			{
-				// HSAVE must be aligned on page-boundary.
-				if page_4kb_offset(value) != 0
-				{
-					false
-				}
-				else
-				{
-					self.nested_hvm.hsave_pa = value;
-					true
-				}
-			}
-			MSR_SVM_KEY =>
-			{
-				todo!("SVM-Key Emulation is not implemented!");
-			}
-			_ =>
-			{
-				warn!("Unexpected wrmsr is intercepted! Index=0x{index:X}. Injecting #GP(0)...");
-				false
-			}
-		}
-	}
-
 	fn handle_msr(&mut self, context: &mut SvmStackTop)
 	{
 		let index = context.gpr_state.rcx as u32;
 		let op_write: bool = unsafe { self.vmread(EXIT_INFO1) };
-		let success = if op_write
+		let mut value = (context.gpr_state.rax & u32::MAX as u64) | (context.gpr_state.rdx << 32);
+		if handle_shared_msr(self, index, op_write, &mut value)
 		{
-			let value = (context.gpr_state.rax & u32::MAX as u64) | (context.gpr_state.rdx << 32);
-			self.handle_wrmsr(index, value)
-		}
-		else if let Some(value) = self.handle_rdmsr(index)
-		{
-			// Write back to registers.
-			// The processor clears the higher 32 bits of RAX and RDX. Leaving them dirty corrupts the 64-bit value
-			// the guest assembles from EDX:EAX (e.g.: Linux propagates EFER of the BSP into the AP trampoline).
-			context.gpr_state.rax = value & u32::MAX as u64;
-			context.gpr_state.rdx = value >> 32;
-			true
-		}
-		else
-		{
-			false
-		};
-		if success
-		{
+			if !op_write
+			{
+				// Write back to registers.
+				// The processor clears the higher 32 bits of RAX and RDX. Leaving them dirty corrupts the 64-bit value
+				// the guest assembles from EDX:EAX (e.g.: Linux propagates EFER of the BSP into the AP trampoline).
+				context.gpr_state.rax = value & u32::MAX as u64;
+				context.gpr_state.rdx = value >> 32;
+			}
 			self.advance_rip();
 		}
 		else

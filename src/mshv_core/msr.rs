@@ -14,189 +14,227 @@ use core::fmt::Display;
 
 use alloc::{slice, string::String};
 use bitfield_struct::bitfield;
-use log::{error, info, trace, warn};
+use log::{error, info, warn};
 
 use super::hvcall::{MSHV_HYPERCALL_CODE32, MSHV_HYPERCALL_CODE64};
 use crate::{
-	mshv_core::MshvVcpuContext,
-	xpf_core::{
-		asm::{
-			crdr::{read_cr8, write_cr8},
-			msr::{rdmsr, wrmsr},
-		},
-		nvbdk::{PAGE_4KB_SIZE, noir_find_virt_by_phys, page_4kb_base, page_4kb_offset},
-		x86::msr::*,
-	},
+	drv_core::lapic::{lapic_eoi, lapic_is_enabled, lapic_is_valid_icr, lapic_read_icr, lapic_read_tpr, lapic_write_tpr},
+	mshv_core::MshvVcpuOps,
+	xpf_core::nvbdk::{PAGE_4KB_SIZE, noir_find_virt_by_phys, page_4kb_base, page_4kb_offset},
 };
 
-impl MshvVcpuContext
+// The handlers of TLFS synthetic MSRs. See the `MsrHandler` type for the semantics of `write`, `value` and the return value.
+
+pub(crate) fn handle_guest_os_id(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
 {
-	fn handle_unknown(&mut self, _write: bool, _value: &mut u64) -> bool
+	let ctxt = vcpu.mshv_context();
+	if write
+	{
+		ctxt.guest_os_id = *value;
+		let os = GuestOsId::from(*value);
+		info!("Guest OS: {os}");
+	}
+	else
+	{
+		*value = ctxt.guest_os_id;
+	}
+	true
+}
+
+pub(crate) fn handle_hypercall(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	let long_mode = vcpu.in_long_mode();
+	let ctxt = vcpu.mshv_context();
+	if write
+	{
+		let old = HypercallConfig::from_bits(ctxt.hypercall_gpfn);
+		if !old.locked()
+		{
+			// This value is changeable only if it is not locked.
+			ctxt.hypercall_gpfn = *value;
+			let src = if long_mode { MSHV_HYPERCALL_CODE64.as_slice() } else { MSHV_HYPERCALL_CODE32.as_slice() };
+			let dest = unsafe {
+				let virt: *mut u8 = noir_find_virt_by_phys(page_4kb_base(*value)).cast();
+				slice::from_raw_parts_mut(virt, src.len())
+			};
+			dest.copy_from_slice(src);
+		}
+	}
+	else
+	{
+		*value = ctxt.hypercall_gpfn;
+	}
+	true
+}
+
+pub(crate) fn handle_vp_index(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	if write
 	{
 		false
 	}
-
-	fn handle_guest_os_id(&mut self, write: bool, value: &mut u64) -> bool
+	else
 	{
-		if write
-		{
-			self.guest_os_id = *value;
-			let os = GuestOsId::from(*value);
-			info!("Guest OS: {os}");
-		}
-		else
-		{
-			*value = self.guest_os_id;
-		}
+		*value = vcpu.get_vp_index() as u64;
 		true
 	}
+}
 
-	fn handle_hypercall(&mut self, write: bool, value: &mut u64) -> bool
+// The synthetic APIC MSRs are accelerated accessors of the EOI, ICR and TPR registers of the Local APIC.
+// They work in both xAPIC and x2APIC modes, so the accesses are forwarded in the current mode of the Local APIC.
+// The Local APIC is not virtualized, so the accesses go to the physical Local APIC.
+
+pub(crate) fn handle_eoi(_vcpu: &mut dyn MshvVcpuOps, write: bool, _value: &mut u64) -> bool
+{
+	// This synthetic MSR is write-only. The written value is ignored.
+	if !write || !lapic_is_enabled()
 	{
-		if write
+		return false;
+	}
+	lapic_eoi();
+	true
+}
+
+pub(crate) fn handle_icr(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	if !lapic_is_enabled()
+	{
+		false
+	}
+	else if write
+	{
+		// In x2APIC mode, writing reserved bits of the ICR would cause #GP in the host.
+		if !lapic_is_valid_icr(*value)
 		{
-			let old = HypercallConfig::from_bits(self.hypercall_gpfn);
-			if !old.locked()
+			return false;
+		}
+		// Don't log here: guests issue thousands of IPIs per second through this MSR.
+		vcpu.inform_apic_icr(*value as u32, (*value >> 32) as u32);
+		true
+	}
+	else
+	{
+		*value = lapic_read_icr();
+		true
+	}
+}
+
+pub(crate) fn handle_tpr(_vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	// Bits 7:0 are the TPR. Bits 63:8 are reserved.
+	if !lapic_is_enabled() || (write && *value > u8::MAX as u64)
+	{
+		false
+	}
+	else if write
+	{
+		lapic_write_tpr(*value as u8);
+		true
+	}
+	else
+	{
+		*value = lapic_read_tpr() as u64;
+		true
+	}
+}
+
+pub(crate) fn handle_vp_assist_page(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	// The VP Assist Page MSR is available along with the synthetic APIC MSRs.
+	let ctxt = vcpu.mshv_context();
+	if !write
+	{
+		*value = ctxt.vp_assist_page;
+		return true;
+	}
+	let new = VpAssistPage::from_bits(*value);
+	if new.rsvd() != 0
+	{
+		return false;
+	}
+	let old = VpAssistPage::from_bits(ctxt.vp_assist_page);
+	if new.enable() && (!old.enable() || old.gpfn() != new.gpfn())
+	{
+		// Present a zeroed page to the guest.
+		// NoirVisor never sets the "No EOI Required" bit of the APIC Assist field, so the guest always issues EOIs.
+		let virt: *mut u8 = unsafe { noir_find_virt_by_phys(new.gpfn() << 12) }.cast();
+		if virt.is_null()
+		{
+			warn!("VP Assist Page at GPA 0x{:X} is not accessible!", new.gpfn() << 12);
+			return false;
+		}
+		unsafe { virt.write_bytes(0, PAGE_4KB_SIZE) };
+	}
+	ctxt.vp_assist_page = *value;
+	true
+}
+
+pub(crate) fn handle_crash_param<const N: usize>(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	let ctxt = vcpu.mshv_context();
+	if write
+	{
+		ctxt.crash_params[N] = *value;
+	}
+	else
+	{
+		*value = ctxt.crash_params[N];
+	}
+	true
+}
+
+pub(crate) fn handle_crash_ctl(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	if write
+	{
+		let ctl = CrashControl::from_bits(*value);
+		if ctl.crash_notify()
+		{
+			let [p0, p1, p2, p3, p4] = vcpu.mshv_context().crash_params;
+			error!("Guest reported a crash on vCPU {}!", vcpu.get_vp_index());
+			error!("P0=0x{p0:016X}, P1=0x{p1:016X}, P2=0x{p2:016X}, P3=0x{p3:016X}, P4=0x{p4:016X}");
+			if ctl.crash_message()
 			{
-				// This value is changeable only if it is not locked.
-				self.hypercall_gpfn = *value;
-				let src = if self.in_long_mode() { MSHV_HYPERCALL_CODE64.as_slice() } else { MSHV_HYPERCALL_CODE32.as_slice() };
-				let dest = unsafe {
-					let virt: *mut u8 = noir_find_virt_by_phys(page_4kb_base(*value)).cast();
-					slice::from_raw_parts_mut(virt, src.len())
-				};
-				dest.copy_from_slice(src);
+				// P3 is the guest-physical address of the message. P4 is the length of the message.
+				log_crash_message(p3, p4);
 			}
 		}
-		else
-		{
-			*value = self.hypercall_gpfn;
-		}
-		true
 	}
-
-	fn handle_vp_index(&mut self, write: bool, value: &mut u64) -> bool
+	else
 	{
-		if write
-		{
-			false
-		}
-		else
-		{
-			*value = self.get_vp_index() as u64;
-			true
-		}
+		// Report the supported crash actions.
+		*value = CrashControl::new().with_crash_message(true).with_crash_notify(true).into_bits();
 	}
+	true
+}
 
-	fn handle_eoi(&mut self, write: bool, value: &mut u64) -> bool
+fn log_crash_message(gpa: u64, length: u64)
+{
+	if length > MAX_CRASH_MESSAGE_LENGTH as u64
 	{
-		if write
-		{
-			// FIXME: Check if it's APIC or x2APIC.
-			wrmsr(MSR_X2APIC_EOI, *value);
-		}
-		// This synthetic MSR is write-only.
-		write
+		warn!("Crash message is too long ({length} bytes)!");
+		return;
 	}
-
-	fn handle_icr(&mut self, write: bool, value: &mut u64) -> bool
+	let mut buffer = [0u8; MAX_CRASH_MESSAGE_LENGTH];
+	let message = &mut buffer[..length as usize];
+	// The message may span over two pages. Copy it page by page.
+	let mut copied = 0;
+	while copied < message.len()
 	{
-		if write
+		let pa = gpa + copied as u64;
+		let size = (PAGE_4KB_SIZE - page_4kb_offset(pa) as usize).min(message.len() - copied);
+		// FIXME: Use vcpu's read_gpa method to read memory.
+		let virt: *const u8 = unsafe { noir_find_virt_by_phys(pa) }.cast();
+		if virt.is_null()
 		{
-			let hi = (*value >> 32) as u32;
-			let lo = *value as u32;
-			trace!("Issuing IPI with ICR-HI=0x{hi:X}, ICR-LO=0x{lo:X}...");
-			self.inform_apic_icr(lo, hi);
-		}
-		else
-		{
-			// FIXME: Check if it's APIC or x2APIC
-			*value = rdmsr(MSR_X2APIC_ICR);
-		}
-		true
-	}
-
-	fn handle_tpr(&mut self, write: bool, value: &mut u64) -> bool
-	{
-		// Synthetic TPR has the same structure as CR8, so just simply forward the access to cr8 register.
-		if write
-		{
-			trace!("Raising cr8 to {value}...");
-			write_cr8(*value);
-		}
-		else
-		{
-			*value = read_cr8();
-		}
-		true
-	}
-
-	fn handle_crash_param<const N: usize>(&mut self, write: bool, value: &mut u64) -> bool
-	{
-		if write
-		{
-			self.crash_params[N] = *value;
-		}
-		else
-		{
-			*value = self.crash_params[N];
-		}
-		true
-	}
-
-	fn handle_crash_ctl(&mut self, write: bool, value: &mut u64) -> bool
-	{
-		if write
-		{
-			let ctl = CrashControl::from_bits(*value);
-			if ctl.crash_notify()
-			{
-				let [p0, p1, p2, p3, p4] = self.crash_params;
-				error!("Guest reported a crash on vCPU {}!", self.get_vp_index());
-				error!("P0=0x{p0:016X}, P1=0x{p1:016X}, P2=0x{p2:016X}, P3=0x{p3:016X}, P4=0x{p4:016X}");
-				if ctl.crash_message()
-				{
-					// P3 is the guest-physical address of the message. P4 is the length of the message.
-					self.log_crash_message(p3, p4);
-				}
-			}
-		}
-		else
-		{
-			// Report the supported crash actions.
-			*value = CrashControl::new().with_crash_message(true).with_crash_notify(true).into_bits();
-		}
-		true
-	}
-
-	fn log_crash_message(&self, gpa: u64, length: u64)
-	{
-		if length > MAX_CRASH_MESSAGE_LENGTH as u64
-		{
-			warn!("Crash message is too long ({length} bytes)!");
+			warn!("Crash message at 0x{pa:X} is not accessible!");
 			return;
 		}
-		let mut buffer = [0u8; MAX_CRASH_MESSAGE_LENGTH];
-		let message = &mut buffer[..length as usize];
-		// The message may span over two pages. Copy it page by page.
-		let mut copied = 0;
-		while copied < message.len()
-		{
-			let pa = gpa + copied as u64;
-			let size = (PAGE_4KB_SIZE - page_4kb_offset(pa) as usize).min(message.len() - copied);
-			// FIXME: Use vcpu's read_gpa method to read memory.
-			let virt: *const u8 = unsafe { noir_find_virt_by_phys(pa) }.cast();
-			if virt.is_null()
-			{
-				warn!("Crash message at 0x{pa:X} is not accessible!");
-				return;
-			}
-			message[copied..copied + size].copy_from_slice(unsafe { slice::from_raw_parts(virt, size) });
-			copied += size;
-		}
-		let message = String::from_utf8_lossy(message);
-		error!("Crash message: {}", message.trim_end_matches('\0'));
+		message[copied..copied + size].copy_from_slice(unsafe { slice::from_raw_parts(virt, size) });
+		copied += size;
 	}
+	let message = String::from_utf8_lossy(message);
+	error!("Crash message: {}", message.trim_end_matches('\0'));
 }
 
 /// The maximum length of guest crash message is 4096 bytes.
@@ -212,61 +250,6 @@ pub struct CrashControl
 	pub crash_message: bool,
 	/// The guest has written the crash parameters. The hypervisor should log them.
 	pub crash_notify: bool,
-}
-
-/// Microsoft Hypervisor Top Level Functional Specification MSR Handler
-///
-/// This function should be implemented as a method of `MshvVcpuContext`. The `context` argument should be `&mut self`. \
-/// The `write` indicates whether the VM-Exit is induced by `wrmsr` or `rdmsr` instruction. \
-/// The `value` indicates the result value.
-/// - If `write` is true, the content referenced by `value` is undefined.
-/// - If `write` is false, `value` is referencing the content to be written into the specified MSR.
-///
-/// The return value indicates if this MSR-access is successful or not.
-/// - If successful, advance the rip and resume the guest.
-/// - If failed, inject `#GP(0)` exception and resume the guest.
-pub type TlfsMsrHandler = fn(context: &mut MshvVcpuContext, write: bool, value: &mut u64) -> bool;
-
-const MSHV_MSR_HANDLERS_COUNT: usize = 12;
-
-static MSHV_MSR_INDICES: [u32; MSHV_MSR_HANDLERS_COUNT] = [
-	HV_X64_MSR_GUEST_OS_ID,
-	HV_X64_MSR_HYPERCALL,
-	HV_X64_MSR_VP_INDEX,
-	HV_X64_MSR_EOI,
-	HV_X64_MSR_ICR,
-	HV_X64_MSR_TPR,
-	HV_X64_MSR_CRASH_P0,
-	HV_X64_MSR_CRASH_P1,
-	HV_X64_MSR_CRASH_P2,
-	HV_X64_MSR_CRASH_P3,
-	HV_X64_MSR_CRASH_P4,
-	HV_X64_MSR_CRASH_CTL,
-];
-
-static MSHV_MSR_HANDLERS: [TlfsMsrHandler; MSHV_MSR_HANDLERS_COUNT] = [
-	MshvVcpuContext::handle_guest_os_id,
-	MshvVcpuContext::handle_hypercall,
-	MshvVcpuContext::handle_vp_index,
-	MshvVcpuContext::handle_eoi,
-	MshvVcpuContext::handle_icr,
-	MshvVcpuContext::handle_tpr,
-	MshvVcpuContext::handle_crash_param::<0>,
-	MshvVcpuContext::handle_crash_param::<1>,
-	MshvVcpuContext::handle_crash_param::<2>,
-	MshvVcpuContext::handle_crash_param::<3>,
-	MshvVcpuContext::handle_crash_param::<4>,
-	MshvVcpuContext::handle_crash_ctl,
-];
-
-pub fn dispatch_mshv_msr_handler(index: u32) -> TlfsMsrHandler
-{
-	// Use binary-search to look for handler.
-	match MSHV_MSR_INDICES.binary_search(&index)
-	{
-		Ok(i) => MSHV_MSR_HANDLERS[i],
-		Err(_) => MshvVcpuContext::handle_unknown,
-	}
 }
 
 #[bitfield(u64)]
@@ -378,6 +361,17 @@ impl Display for GuestOsId
 			}
 		}
 	}
+}
+
+/// Contents of the `HV_X64_MSR_VP_ASSIST_PAGE` synthetic MSR.
+#[bitfield(u64)]
+pub struct VpAssistPage
+{
+	pub enable: bool,
+	#[bits(11)]
+	pub rsvd: u64,
+	#[bits(52)]
+	pub gpfn: u64,
 }
 
 #[bitfield(u64)]

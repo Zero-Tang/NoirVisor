@@ -21,6 +21,7 @@ use cvm_core::x86::cpuid::StaticCpuidData;
 use xpf_core::{nvbdk::*, x86::xstate::BoxedXState};
 
 pub mod cpuid;
+pub mod msr;
 
 pub struct CvmX86Vcpu
 {

@@ -17,24 +17,18 @@ use pastey::paste;
 
 use super::{VtStackTop, VtVcpu, hvcall::dispatch_hypercall, ia32::msr::*, vmcs::*};
 use crate::{
-	cvm_core::x86::cpuid::dispatch_cpuid_handler,
+	cvm_core::x86::{cpuid::dispatch_cpuid_handler, msr::handle_msr},
 	disasm::emulator::{EmulatorOps, Instruction},
 	drv_core::lapic::*,
-	mshv_core::msr::dispatch_mshv_msr_handler,
 	xpf_core::{
 		allocator::is_allocated_page,
-		asm::{
-			misc::wbinvd,
-			msr::{rdmsr, wrmsr},
-			vt::*,
-		},
+		asm::{misc::wbinvd, msr::rdmsr, vt::*},
 		ci::is_ci_phys_page,
 		intflt::InterruptDisposition,
 		nvbdk::PAGE_4KB_SIZE,
 		x86::{
 			crdr::*,
 			interrupts::{EventType, GENERAL_PROTECTION_FAULT},
-			msr::{MSR_APIC_BASE, MSR_X2APIC_ICR},
 		},
 	},
 	*,
@@ -408,91 +402,35 @@ impl VtVcpu
 		}
 	}
 
+	fn emulate_msr(&mut self, context: &mut VtStackTop, write: bool)
+	{
+		let index = context.gpr_state.rcx as u32;
+		let mut value = (context.gpr_state.rax & u32::MAX as u64) | (context.gpr_state.rdx << 32);
+		if handle_msr(self, index, write, &mut value)
+		{
+			if !write
+			{
+				// The processor clears the higher 32 bits of RAX and RDX.
+				context.gpr_state.rax = value & u32::MAX as u64;
+				context.gpr_state.rdx = value >> 32;
+			}
+			self.advance_rip();
+		}
+		else
+		{
+			// The request failed. Inject #GP(0) without advancing rip.
+			unsafe { inject_event(GENERAL_PROTECTION_FAULT, EventType::HardwareException, Some(0), true, 0) };
+		}
+	}
+
 	fn handle_rdmsr(&mut self, context: &mut VtStackTop)
 	{
-		let index: u32 = context.gpr_state.rcx as u32;
-		let ret_val: Option<u64> = match index
-		{
-			// Prevent the Guest from updating microcode.
-			// Returning u64::MAX should prevent the guest from loading microcodes,
-			// unless they ignore the current version of microcode.
-			MSR_BIOS_UPDATE_TRIGGER => Some(u64::MAX),
-			(0x40000000..0x80000000) =>
-			{
-				let f = dispatch_mshv_msr_handler(index);
-				let mut r: u64 = 0;
-				if f(&mut self.mshv_ctxt, false, &mut r) { Some(r) } else { None }
-			}
-			_ =>
-			{
-				error!("Unexpected interception to rdmsr! MSR-Index: 0x{index:X}");
-				None
-			}
-		};
-		match ret_val
-		{
-			Some(v) =>
-			{
-				context.gpr_state.rax = v & u32::MAX as u64;
-				context.gpr_state.rdx = v >> 32;
-				self.advance_rip();
-			}
-			None =>
-			unsafe { inject_event(GENERAL_PROTECTION_FAULT, EventType::HardwareException, Some(0), true, 0) },
-		}
+		self.emulate_msr(context, false);
 	}
 
 	fn handle_wrmsr(&mut self, context: &mut VtStackTop)
 	{
-		let index: u32 = context.gpr_state.rcx as u32;
-		let fault = match index
-		{
-			// Prevent the Guest from updating microcode.
-			// Do so by ignoring the update request.
-			MSR_BIOS_UPDATE_TRIGGER => false,
-			// Track the mode of the Local APIC.
-			MSR_APIC_BASE => !lapic_write_base((context.gpr_state.rax & 0xFFFFFFFF) | (context.gpr_state.rdx << 32)),
-			MSR_X2APIC_ICR =>
-			{
-				// Writing reserved bits, or writing the ICR in non-x2APIC mode, would cause #GP.
-				const ICR_RESERVED_BITS: u64 = 0xFFF33000;
-				let value = (context.gpr_state.rax & 0xFFFFFFFF) | (context.gpr_state.rdx << 32);
-				if !lapic_is_x2apic_mode() || value & ICR_RESERVED_BITS != 0
-				{
-					true
-				}
-				else
-				{
-					// INIT and Startup-IPI must go through the filter.
-					if !self.filter_icr(value as u32, (value >> 32) as u32)
-					{
-						wrmsr(MSR_X2APIC_ICR, value);
-					}
-					false
-				}
-			}
-			(0x40000000..0x80000000) =>
-			{
-				let f = dispatch_mshv_msr_handler(index);
-				let mut v = (context.gpr_state.rax & 0xFFFFFFFF) | (context.gpr_state.rdx << 32);
-				!f(&mut self.mshv_ctxt, true, &mut v)
-			}
-			_ =>
-			{
-				error!("Unexpected interception to wrmsr! MSR-Index: 0x{index:X}");
-				true
-			}
-		};
-		unsafe {
-			if fault
-			{
-				inject_event(GENERAL_PROTECTION_FAULT, EventType::HardwareException, Some(0), true, 0);
-			}
-			else
-			{
-				self.advance_rip();
-			}
-		};
+		self.emulate_msr(context, true);
 	}
 
 	fn handle_invalid_state(&mut self, _context: &mut VtStackTop)

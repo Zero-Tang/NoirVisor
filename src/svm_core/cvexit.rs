@@ -16,12 +16,14 @@ use log::{error, trace};
 use nvcvm::interface::{CvmMemoryAccessFlags, InterceptCode};
 
 use crate::{
-	cvm_core::x86::cpuid::{CpuidHandlerOps, StaticCpuidData, dispatch_cpuid_handler},
+	cvm_core::x86::{
+		cpuid::{CpuidHandlerOps, StaticCpuidData, dispatch_cpuid_handler},
+		msr::handle_msr,
+	},
 	disasm::emulator::EmulatorOps,
 	svm_core::{
 		SvmVcpu, VmcbOps,
 		custom::SvmCustomVcpu,
-		cvmsr::dispatch_msr_handler,
 		exit::*,
 		npt::NptFaultCode,
 		vmcb::{CrInterceptInformation, IoInterceptInformation},
@@ -187,29 +189,24 @@ impl SvmCustomVcpu
 	{
 		// Dispatch it to the shared MSR handler.
 		let index = self.state.gpr.rcx as u32;
-		match dispatch_msr_handler(index)
+		let write = self.read_exit_info1() != 0;
+		let mut value = (self.state.gpr.rax & u32::MAX as u64) | (self.state.gpr.rdx << 32);
+		if handle_msr(self, index, write, &mut value)
 		{
-			Some(handler_fn) =>
+			if !write
 			{
-				let write = self.read_exit_info1() != 0;
-				if handler_fn(self, write)
-				{
-					// No exceptions happened. Advance the rip.
-					self.advance_rip();
-				}
-				else
-				{
-					// Exception happened. Throw it into the guest.
-					cold_path();
-					self.inject_event(GENERAL_PROTECTION_FAULT, EventType::HardwareException, Some(0), true);
-				}
+				// The processor clears the higher 32 bits of RAX and RDX.
+				self.state.gpr.rax = value & u32::MAX as u64;
+				self.state.gpr.rdx = value >> 32;
 			}
-			None =>
-			{
-				cold_path();
-				error!("MSR 0x{index:X} is not supported! Throwing #GP(0)...");
-				self.inject_event(GENERAL_PROTECTION_FAULT, EventType::HardwareException, Some(0), true);
-			}
+			// No exceptions happened. Advance the rip.
+			self.advance_rip();
+		}
+		else
+		{
+			// Exception happened. Throw it into the guest.
+			cold_path();
+			self.inject_event(GENERAL_PROTECTION_FAULT, EventType::HardwareException, Some(0), true);
 		}
 	}
 

@@ -242,7 +242,7 @@ impl MshvCpuidType for HypervisorFeatureId
 {
 	fn guest() -> Self
 	{
-		Self::new().with_hypercall_msr(true).with_vp_index(true).with_guest_crash_msr(true)
+		Self::new().with_hypercall_msr(true).with_vp_index(true).with_apic_msr(true).with_guest_crash_msr(true)
 	}
 }
 
@@ -284,7 +284,8 @@ impl MshvCpuidType for HypervisorImplementationRecommendation
 {
 	fn guest() -> Self
 	{
-		Self::new().with_relaxed_timing(true)
+		// Recommend the guest to use the synthetic MSRs to access EOI, ICR and TPR of the Local APIC.
+		Self::new().with_msr_eoi_icr_tpr(true).with_relaxed_timing(true)
 	}
 }
 
