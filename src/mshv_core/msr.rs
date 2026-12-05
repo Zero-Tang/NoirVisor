@@ -14,19 +14,13 @@ use core::fmt::Display;
 
 use alloc::{slice, string::String};
 use bitfield_struct::bitfield;
-use log::{error, info, trace, warn};
+use log::{error, info, warn};
 
 use super::hvcall::{MSHV_HYPERCALL_CODE32, MSHV_HYPERCALL_CODE64};
 use crate::{
+	drv_core::lapic::{lapic_eoi, lapic_is_enabled, lapic_is_valid_icr, lapic_read_icr, lapic_read_tpr, lapic_write_tpr},
 	mshv_core::MshvVcpuOps,
-	xpf_core::{
-		asm::{
-			crdr::{read_cr8, write_cr8},
-			msr::{rdmsr, wrmsr},
-		},
-		nvbdk::{PAGE_4KB_SIZE, noir_find_virt_by_phys, page_4kb_base, page_4kb_offset},
-		x86::msr::*,
-	},
+	xpf_core::nvbdk::{PAGE_4KB_SIZE, noir_find_virt_by_phys, page_4kb_base, page_4kb_offset},
 };
 
 // The handlers of TLFS synthetic MSRs. See the `MsrHandler` type for the semantics of `write`, `value` and the return value.
@@ -86,46 +80,92 @@ pub(crate) fn handle_vp_index(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &m
 	}
 }
 
-pub(crate) fn handle_eoi(_vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+// The synthetic APIC MSRs are accelerated accessors of the EOI, ICR and TPR registers of the Local APIC.
+// They work in both xAPIC and x2APIC modes, so the accesses are forwarded in the current mode of the Local APIC.
+// The Local APIC is not virtualized, so the accesses go to the physical Local APIC.
+
+pub(crate) fn handle_eoi(_vcpu: &mut dyn MshvVcpuOps, write: bool, _value: &mut u64) -> bool
 {
-	if write
+	// This synthetic MSR is write-only. The written value is ignored.
+	if !write || !lapic_is_enabled()
 	{
-		// FIXME: Check if it's APIC or x2APIC.
-		wrmsr(MSR_X2APIC_EOI, *value);
+		return false;
 	}
-	// This synthetic MSR is write-only.
-	write
+	lapic_eoi();
+	true
 }
 
 pub(crate) fn handle_icr(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
 {
-	if write
+	if !lapic_is_enabled()
 	{
-		let hi = (*value >> 32) as u32;
-		let lo = *value as u32;
-		trace!("Issuing IPI with ICR-HI=0x{hi:X}, ICR-LO=0x{lo:X}...");
-		vcpu.inform_apic_icr(lo, hi);
+		false
+	}
+	else if write
+	{
+		// In x2APIC mode, writing reserved bits of the ICR would cause #GP in the host.
+		if !lapic_is_valid_icr(*value)
+		{
+			return false;
+		}
+		// Don't log here: guests issue thousands of IPIs per second through this MSR.
+		vcpu.inform_apic_icr(*value as u32, (*value >> 32) as u32);
+		true
 	}
 	else
 	{
-		// FIXME: Check if it's APIC or x2APIC
-		*value = rdmsr(MSR_X2APIC_ICR);
+		*value = lapic_read_icr();
+		true
 	}
-	true
 }
 
 pub(crate) fn handle_tpr(_vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
 {
-	// Synthetic TPR has the same structure as CR8, so just simply forward the access to cr8 register.
-	if write
+	// Bits 7:0 are the TPR. Bits 63:8 are reserved.
+	if !lapic_is_enabled() || (write && *value > u8::MAX as u64)
 	{
-		trace!("Raising cr8 to {value}...");
-		write_cr8(*value);
+		false
+	}
+	else if write
+	{
+		lapic_write_tpr(*value as u8);
+		true
 	}
 	else
 	{
-		*value = read_cr8();
+		*value = lapic_read_tpr() as u64;
+		true
 	}
+}
+
+pub(crate) fn handle_vp_assist_page(vcpu: &mut dyn MshvVcpuOps, write: bool, value: &mut u64) -> bool
+{
+	// The VP Assist Page MSR is available along with the synthetic APIC MSRs.
+	let ctxt = vcpu.mshv_context();
+	if !write
+	{
+		*value = ctxt.vp_assist_page;
+		return true;
+	}
+	let new = VpAssistPage::from_bits(*value);
+	if new.rsvd() != 0
+	{
+		return false;
+	}
+	let old = VpAssistPage::from_bits(ctxt.vp_assist_page);
+	if new.enable() && (!old.enable() || old.gpfn() != new.gpfn())
+	{
+		// Present a zeroed page to the guest.
+		// NoirVisor never sets the "No EOI Required" bit of the APIC Assist field, so the guest always issues EOIs.
+		let virt: *mut u8 = unsafe { noir_find_virt_by_phys(new.gpfn() << 12) }.cast();
+		if virt.is_null()
+		{
+			warn!("VP Assist Page at GPA 0x{:X} is not accessible!", new.gpfn() << 12);
+			return false;
+		}
+		unsafe { virt.write_bytes(0, PAGE_4KB_SIZE) };
+	}
+	ctxt.vp_assist_page = *value;
 	true
 }
 
@@ -321,6 +361,17 @@ impl Display for GuestOsId
 			}
 		}
 	}
+}
+
+/// Contents of the `HV_X64_MSR_VP_ASSIST_PAGE` synthetic MSR.
+#[bitfield(u64)]
+pub struct VpAssistPage
+{
+	pub enable: bool,
+	#[bits(11)]
+	pub rsvd: u64,
+	#[bits(52)]
+	pub gpfn: u64,
 }
 
 #[bitfield(u64)]

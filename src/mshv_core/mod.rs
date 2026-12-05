@@ -44,6 +44,8 @@ pub struct MshvVcpuContext
 	pub guest_os_id: u64,
 	/// Guest crash parameters `HV_X64_MSR_CRASH_P0` - `HV_X64_MSR_CRASH_P4`.
 	pub crash_params: [u64; 5],
+	/// The value of `HV_X64_MSR_VP_ASSIST_PAGE`.
+	pub vp_assist_page: u64,
 }
 
 #[allow(dead_code)]

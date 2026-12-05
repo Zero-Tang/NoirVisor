@@ -17,7 +17,7 @@ use static_collections::bitmap::RefBitmap;
 
 use crate::{
 	disasm::emulator::EmulatorOps,
-	drv_core::lapic::{lapic_is_x2apic_mode, lapic_write_base},
+	drv_core::lapic::{lapic_is_valid_icr, lapic_is_x2apic_mode, lapic_write_base},
 	mshv_core::{MshvVcpuOps, msr::*},
 	svm_core::amd64::msr::*,
 	vt_core::ia32::msr::{MSR_BIOS_UPDATE_TRIGGER, MSR_MISC_ENABLE},
@@ -185,8 +185,7 @@ fn handle_x2apic_icr(vcpu: &mut (dyn MsrHandlerOps + 'static), write: bool, valu
 	else if write
 	{
 		// Writing reserved bits would cause #GP.
-		const ICR_RESERVED_BITS: u64 = 0xFFF33000;
-		if *value & ICR_RESERVED_BITS != 0
+		if !lapic_is_valid_icr(*value)
 		{
 			return false;
 		}
@@ -282,6 +281,7 @@ static MSR_HANDLER_GROUPS: [MsrHandlerGroup; 14] = [
 			tlfs_handler!(HV_X64_MSR_EOI, handle_eoi),
 			tlfs_handler!(HV_X64_MSR_ICR, handle_icr),
 			tlfs_handler!(HV_X64_MSR_TPR, handle_tpr),
+			tlfs_handler!(HV_X64_MSR_VP_ASSIST_PAGE, handle_vp_assist_page),
 		],
 	},
 	MsrHandlerGroup {
