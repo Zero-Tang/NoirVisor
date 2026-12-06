@@ -31,7 +31,7 @@ use crate::{
 	xpf_core::{
 		asm::misc::wbinvd,
 		x86::{
-			crdr::Cr4,
+			crdr::{Cr4, Xcr0},
 			interrupts::*,
 		},
 	},
@@ -320,6 +320,36 @@ impl SvmCustomVcpu
 		}
 	}
 
+	fn handle_xsetbv(&mut self, host_vcpu: &mut SvmVcpu)
+	{
+		if !self.read_cr4().osxsave()
+		{
+			self.inject_event(INVALID_OPCODE_FAULT, EventType::HardwareException, None, true);
+			return;
+		}
+		let index = self.state.gpr.rcx as u32;
+		let value = Xcr0::from_bits((self.state.gpr.rax & u32::MAX as u64) | (self.state.gpr.rdx << 32));
+		// Only the components managed by the hypervisor (i.e.: those in host XCR0) can be enabled.
+		let supported = host_vcpu.get_stack_top().host_xcr0;
+		// x87 must be enabled in xcr0 in whatever circumstances.
+		let mut valid = index == 0 && self.read_cpl() == 0 && value.x87();
+		// SSE must be enabled when AVX is enabled.
+		valid &= !value.avx() || value.sse();
+		// Unsupported bits must be cleared.
+		valid &= value.into_bits() & !supported == 0;
+		if valid
+		{
+			self.state.xcrs.xcr0 = value.into_bits();
+			// The assembly part loads the guest XCR0 from the stack top.
+			host_vcpu.get_stack_top_mut().guest_xcr0 = value.into_bits();
+			self.advance_rip();
+		}
+		else
+		{
+			self.inject_event(GENERAL_PROTECTION_FAULT, EventType::HardwareException, Some(0), true);
+		}
+	}
+
 	fn handle_shutdown(&mut self, host_vcpu: &mut SvmVcpu)
 	{
 		error!("CVM Guest triggered a triple-fault!");
@@ -394,7 +424,7 @@ pub(super) static SVM_CVEXIT_HANDLER_GROUP1: [SvmCvExitHandler; SVM_MAXIMUM_CODE
 	set(&mut x, INTERCEPTED_STGI, SvmCustomVcpu::handle_unknown_instruction);
 	set(&mut x, INTERCEPTED_CLGI, SvmCustomVcpu::handle_unknown_instruction);
 	set(&mut x, INTERCEPTED_SKINIT, SvmCustomVcpu::handle_unknown_instruction);
-	set(&mut x, INTERCEPTED_XSETBV, SvmCustomVcpu::handle_unknown_instruction);
+	set(&mut x, INTERCEPTED_XSETBV, SvmCustomVcpu::handle_xsetbv);
 	set(&mut x, INTERCEPTED_VINTR, SvmCustomVcpu::handle_vintr);
 	// Exceptions requested by the user hypervisor.
 	let mut i = 0;
