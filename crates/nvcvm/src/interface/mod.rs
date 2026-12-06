@@ -125,6 +125,15 @@ pub struct CvmRequestedEvent
 	pub payload: u64,
 }
 
+/// The requested event is an external (maskable) interrupt. /// It will be delivered as soon as the vCPU is able to accept maskable interrupts.
+pub const CVM_EVENT_TYPE_EXTERNAL_INTERRUPT: u8 = 0;
+/// The requested event is a Non-Maskable Interrupt. The `vector` field is ignored.
+pub const CVM_EVENT_TYPE_NMI: u8 = 2;
+/// The requested event is a hardware exception.
+pub const CVM_EVENT_TYPE_HARDWARE_EXCEPTION: u8 = 3;
+/// The requested event is a software interrupt. (e.g.: `int n` instruction)
+pub const CVM_EVENT_TYPE_SOFTWARE_INTERRUPT: u8 = 4;
+
 /// Intercept the `cpuid` instruction and deliver it to the user hypervisor. /// Value: `0` to let NoirVisor handle `cpuid`, non-zero to intercept `cpuid`.
 pub const CVM_VCPU_OPTION_INTERCEPT_CPUID: u32 = 0;
 /// Intercept exceptions and deliver them to the user hypervisor. /// Value: bitmap of exception vectors to be intercepted. Only the lower 32 bits are used.
@@ -170,6 +179,9 @@ impl InterceptCode
 	/// user hypervisor specified interception for it. \
 	/// User hypervisor may yield the thread to give host a better performance.
 	pub const PAUSE: Self = Self(12);
+	/// The vCPU is able to accept maskable interrupts while the user hypervisor
+	/// requested the interrupt window by setting `request_interrupt_window` in the VPCB.
+	pub const INTERRUPT_WINDOW: Self = Self(13);
 
 	/// A physical interrupt arrived during vCPU's execution. \
 	/// User hypervisor should ignore this VM-Exit and continue its execution.
@@ -390,6 +402,19 @@ pub struct X64SyncFlags
 	rsvd: u64,
 }
 
+#[bitfield(u8)]
+pub struct CvmVcpuStateFlags
+{
+	/// The vCPU is in an interrupt shadow. (e.g.: right after `sti` or `mov ss` instruction)
+	pub interrupt_shadow: bool,
+	/// The vCPU has `rflags.IF` set and is not in an interrupt shadow. 	/// i.e.: The vCPU is able to accept a maskable interrupt right now.
+	pub interruptible: bool,
+	/// An event requested by the user hypervisor is pending to be delivered.
+	pub event_pending: bool,
+	#[bits(5)]
+	rsvd: u8,
+}
+
 /// # VPCB Structure
 /// The VPCB (Virtual Processor Control Block) structure is intended
 /// for user hypervisor to control execution by changing fields in
@@ -406,6 +431,8 @@ pub struct Vpcb
 	pub request_interrupt_window: bool,
 	/// If true, rescinds (kicks) the vCPU.
 	pub request_rescission: bool,
+	/// The state of the vCPU reported by NoirVisor upon interception.
+	pub vcpu_state: CvmVcpuStateFlags,
 	/// Bitmap for what registers should be synchronized.
 	pub sync_flags: X64SyncFlags,
 	/// Exit Context.

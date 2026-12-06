@@ -17,6 +17,7 @@ use alloc::{
 use core::{
 	ffi::c_void,
 	ptr::null_mut,
+	ptr::{read_volatile, write_volatile},
 	slice,
 	sync::atomic::{AtomicBool, Ordering},
 };
@@ -362,6 +363,81 @@ impl SvmCustomVcpu
 		self.write_tlb_control(TLB_CONTROL_FLUSH_GUEST_TLB);
 	}
 
+	/// Checks if the vCPU is able to accept a maskable interrupt right now.
+	pub(super) fn is_interruptible(&self) -> bool
+	{
+		self.read_rflags().r#if() && !self.read_guest_interrupt().interrupt_shadow()
+	}
+
+	/// Requests a VM-Exit as soon as the vCPU is able to accept a maskable interrupt.
+	pub(super) fn arm_interrupt_window(&mut self)
+	{
+		let avic = self.read_avic_control().with_v_irq(true).with_v_ignore_tpr(true).with_v_intr_prio(0xF).with_v_intr_vector(0);
+		self.write_avic_control(avic);
+		let iv1 = self.read_intercept_vector1().with_virt_intr(true);
+		self.write_intercept_vector1(iv1);
+	}
+
+	/// Cancels the request of VM-Exit for interrupt window.
+	pub(super) fn disarm_interrupt_window(&mut self)
+	{
+		let avic = self.read_avic_control().with_v_irq(false).with_v_ignore_tpr(false);
+		self.write_avic_control(avic);
+		let iv1 = self.read_intercept_vector1().with_virt_intr(false);
+		self.write_intercept_vector1(iv1);
+	}
+
+	/// Writes the event into VMCB so that it will be delivered upon the next VM-Entry.
+	pub(super) fn inject_requested_event(&mut self, event: EventInjection, payload: u64)
+	{
+		if event.event_type() == EventType::HardwareException as u8
+		{
+			// Some exceptions carry a payload that must be loaded prior to delivery.
+			match event.vector()
+			{
+				PAGE_FAULT => self.write_cr2(payload),
+				DEBUG_FAULT_OR_TRAP => self.write_dr6(Dr6::from_bits(payload)),
+				_ =>
+				{}
+			}
+		}
+		self.write_event_injection(event);
+	}
+
+	/// Delivers the events requested by the user hypervisor. It must be called right before VM-Entry.
+	fn prepare_event_injection(&mut self)
+	{
+		let request_window = unsafe { read_volatile(&raw const (*self.vpcb).request_interrupt_window) };
+		self.disarm_interrupt_window();
+		if self.read_event_injection().valid()
+		{
+			// An event is already scheduled (e.g.: re-injection of an event whose delivery was interrupted).
+			// Defer the requested event until the vCPU is able to accept it.
+			if self.pending_event.is_some() || request_window
+			{
+				self.arm_interrupt_window();
+			}
+			return;
+		}
+		if let Some((event, payload)) = self.pending_event
+		{
+			if event.event_type() != EventType::ExternalInterrupt as u8 || self.is_interruptible()
+			{
+				self.inject_requested_event(event, payload);
+				self.pending_event = None;
+			}
+			else
+			{
+				// The vCPU is not able to accept the maskable interrupt right now.
+				self.arm_interrupt_window();
+				return;
+			}
+		}
+		if request_window
+		{
+			self.arm_interrupt_window();
+		}
+	}
 
 	/// Reports the interruptibility of the vCPU into the VPCB.
 	fn report_vcpu_state(&mut self)
@@ -387,6 +463,40 @@ impl SvmCustomVcpu
 			r
 		}
 	}
+
+	/// Requests an event to be delivered to the vCPU.
+	pub(super) fn request_event(&mut self, event: &CvmRequestedEvent) -> Result<(), Status>
+	{
+		if self.pending_event.is_some()
+		{
+			return Err(Status::EVENT_PENDING);
+		}
+		let info = event.info;
+		let (vector, event_type, has_error_code) = match info.r#type()
+		{
+			CVM_EVENT_TYPE_EXTERNAL_INTERRUPT => (info.vector(), EventType::ExternalInterrupt, false),
+			CVM_EVENT_TYPE_NMI => (NMI_INTERRUPT, EventType::NonMaskableInterrupt, false),
+			CVM_EVENT_TYPE_HARDWARE_EXCEPTION =>
+			{
+				// Vector 2 is NMI rather than an exception. Vectors above 31 are not exceptions.
+				if info.vector() >= 32 || info.vector() == NMI_INTERRUPT
+				{
+					return Err(Status::INVALID_PARAMETER);
+				}
+				(info.vector(), EventType::HardwareException, info.has_error_code())
+			}
+			CVM_EVENT_TYPE_SOFTWARE_INTERRUPT => (info.vector(), EventType::SoftwareInterrupt, false),
+			_ => return Err(Status::INVALID_PARAMETER),
+		};
+		if info.has_error_code() && !has_error_code
+		{
+			return Err(Status::INVALID_PARAMETER);
+		}
+		let evt = EventInjection::construct(vector, event_type, has_error_code, true, event.error_code);
+		self.pending_event = Some((evt, event.payload));
+		Ok(())
+	}
+
 	/// Sets an option of the vCPU.
 	pub(super) fn set_option(&mut self, option: u32, value: u64) -> Result<(), Status>
 	{

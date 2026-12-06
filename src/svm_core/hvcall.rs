@@ -19,13 +19,13 @@ use core::{
 use log::warn;
 use nvcvm::{
 	hvcall::*,
-	interface::{CVM_CAPABILITY_CODE_FEATURES, CvmCapabilityFeatures, CvmHandle, CvmMapping},
+	interface::{CVM_CAPABILITY_CODE_FEATURES, CvmCapabilityFeatures, CvmHandle, CvmMapping, InterceptCode},
 	status::{Status, unwrap_status},
 };
 use pastey::paste;
 
 use super::*;
-use crate::{cvm_core::x86::*, disasm::emulator::EmulatorOps, xpf_core::x86::interrupts::*};
+use crate::{cvm_core::x86::*, disasm::emulator::EmulatorOps, svm_core::custom::SvmCustomVcpu, xpf_core::x86::interrupts::*};
 
 macro_rules! check_context_size {
 	($name:tt,$size:expr) => {
@@ -272,12 +272,18 @@ impl SvmVcpu
 			Some(Some(vcpu)) => vcpu.clone(),
 			_ => return Ok(Status::SYNCHRONIZATION_VIOLATION),
 		};
-		let Some(vcpu_lk) = vcpu.try_lock()
+		let Some(mut vcpu_lk) = vcpu.try_lock()
 		else
 		{
 			error!("Failed to acquire vCPU mutex!");
 			return Ok(Status::SYNCHRONIZATION_VIOLATION);
 		};
+		if vcpu_lk.take_rescission()
+		{
+			// The user hypervisor rescinded the vCPU before it runs. Do not enter the guest at all.
+			vcpu_lk.vpcb_mut().intercept_code = InterceptCode::RESCISSION;
+			return Ok(Status::SUCCESS);
+		}
 		// Save the VM-Handle and vCPU ID.
 		self.cv_host_save.from_vcpu = Some((CvmHandle(ctxt.handle), ctxt.vcpu_id));
 		// We need to circumvent the RAII in order to keep the vCPU's mutex locked.
@@ -287,10 +293,46 @@ impl SvmVcpu
 		Ok(Status::SUCCESS)
 	}
 
-	fn hvcall_request_event(&mut self, _context: *mut c_void, _context_size: usize) -> Result<Status, (u8, Option<u32>)>
+	/// Locks the specified CVM vCPU (which must not be running) and performs an operation on it.
+	fn with_cv_vcpu(&self, handle: u32, vcpu_id: u32, f: impl FnOnce(&mut SvmCustomVcpu) -> Result<(), Status>) -> Status
 	{
-		error!("Request-Event is not supported!");
-		Ok(Status::NOT_IMPLEMENTED)
+		let hv = unsafe { &*(self.hypervisor as *const SvmHypervisor) };
+		let vcpus = match hv.vm_list.read().get(handle as usize)
+		{
+			Some(Some(vm)) => vm.read().vcpus.clone(),
+			_ => return Status::INVALID_PARAMETER,
+		};
+		let vcpu = match vcpus.read().get(vcpu_id as usize)
+		{
+			Some(Some(vcpu)) => vcpu.clone(),
+			_ => return Status::VCPU_NOT_EXIST,
+		};
+		// If the vCPU is running, the operation must be rejected.
+		let Some(mut vcpu_lk) = vcpu.try_lock()
+		else
+		{
+			return Status::SYNCHRONIZATION_VIOLATION;
+		};
+		unwrap_status(f(&mut vcpu_lk))
+	}
+
+	fn hvcall_request_event(&mut self, context: *mut c_void, context_size: usize) -> Result<Status, (u8, Option<u32>)>
+	{
+		check_context_size!(RequestEvent, context_size);
+		let mut buff: MaybeUninit<CvmHypercallRequestEventContext> = MaybeUninit::uninit();
+		let ctxt = match self
+			.read_virt(context as u64, unsafe { slice::from_raw_parts_mut(buff.as_mut_ptr().cast(), size_of_val(&buff)) })
+		{
+			Ok(_) =>
+			unsafe { buff.assume_init_ref() },
+			Err((code, fault_va)) =>
+			{
+				error!("Page-Fault while reading from CVM-Hypercall Context! CR2: 0x{fault_va:X}, Code: {code}");
+				self.write_cr2(fault_va);
+				return Err((PAGE_FAULT, Some(code.into_bits())));
+			}
+		};
+		Ok(self.with_cv_vcpu(ctxt.handle, ctxt.vcpu_id, |cvcpu| cvcpu.request_event(&ctxt.event)))
 	}
 
 	fn hvcall_set_vcpu_option(&mut self, context: *mut c_void, context_size: usize) -> Result<Status, (u8, Option<u32>)>

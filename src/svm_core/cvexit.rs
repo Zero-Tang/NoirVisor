@@ -118,8 +118,42 @@ impl SvmCustomVcpu
 
 	fn handle_physintr(&mut self, host_vcpu: &mut SvmVcpu)
 	{
-		unsafe {
-			(*self.vpcb).intercept_code = InterceptCode::SCHEDULER_EXIT;
+		// If the user hypervisor requested a rescission meanwhile, report it as a rescission.
+		let code = if self.take_rescission() { InterceptCode::RESCISSION } else { InterceptCode::SCHEDULER_EXIT };
+		self.vpcb_mut().intercept_code = code;
+		host_vcpu.switch_world_to_host(self);
+	}
+
+	fn handle_vintr(&mut self, host_vcpu: &mut SvmVcpu)
+	{
+		// The vCPU is able to accept maskable interrupts now.
+		self.disarm_interrupt_window();
+		let vpcb = self.vpcb_mut();
+		if let Some((event, payload)) = self.pending_event
+		{
+			if self.read_exit_int_info().valid()
+			{
+				// Another event will be re-injected. Wait for the next window.
+				self.arm_interrupt_window();
+			}
+			else
+			{
+				// Deliver the pending interrupt without bothering the user hypervisor.
+				self.inject_requested_event(event, payload);
+				self.pending_event = None;
+				if vpcb.request_interrupt_window
+				{
+					self.arm_interrupt_window();
+				}
+			}
+		}
+		else if vpcb.request_interrupt_window
+		{
+			// The user hypervisor requested the interrupt window. The request is consumed.
+			vpcb.request_interrupt_window = false;
+			vpcb.intercept_code = InterceptCode::INTERRUPT_WINDOW;
+			vpcb.exit_context.next_rip = self.read_rip();
+			host_vcpu.switch_world_to_host(self);
 		}
 		host_vcpu.switch_world_to_host(self);
 	}
@@ -294,6 +328,7 @@ pub(super) static SVM_CVEXIT_HANDLER_GROUP1: [SvmCvExitHandler; SVM_MAXIMUM_CODE
 	set(&mut x, INTERCEPTED_CLGI, SvmCustomVcpu::handle_unknown_instruction);
 	set(&mut x, INTERCEPTED_SKINIT, SvmCustomVcpu::handle_unknown_instruction);
 	set(&mut x, INTERCEPTED_XSETBV, SvmCustomVcpu::handle_unknown_instruction);
+	set(&mut x, INTERCEPTED_VINTR, SvmCustomVcpu::handle_vintr);
 	x
 };
 
