@@ -69,7 +69,7 @@ impl Default for SvmCvHostVcpuState
 {
 	fn default() -> Self
 	{
-		unsafe { core::mem::zeroed() }
+		Self { gpr: GprState::default(), dr0: 0, dr1: 0, dr2: 0, dr3: 0, xcr0: 0, xstate: BoxedXState::null(), from_vcpu: None }
 	}
 }
 
@@ -675,18 +675,24 @@ impl CvmHvOps for SvmHypervisor
 			error!("The VM Handle ({}) is invalid!", vm.0);
 			return Err(Status::INVALID_PARAMETER);
 		};
+		if vcpu_id >= SVM_CUSTOM_VCPU_LIMIT
+		{
+			error!("The vCPU ID ({vcpu_id}) exceeds the limit!");
+			return Err(Status::INVALID_PARAMETER);
+		}
 		let vm_lk = vm.read();
 		let mut vcpu_list_lk = vm_lk.vcpus.write();
 		if vcpu_id >= vcpu_list_lk.len()
 		{
-			// The vCPU ID is greater than the list. Reserve space.
-			let rsvd_count = vcpu_list_lk.len() + 1;
-			vcpu_list_lk.try_reserve(rsvd_count)?;
-			// Fill the new area with None.
-			for _ in 0..rsvd_count
-			{
-				vcpu_list_lk.push(None);
-			}
+			// The vCPU ID is greater than the list. Reserve space and fill the new area with None.
+			let new_len = vcpu_id + 1;
+			let additional = new_len - vcpu_list_lk.len();
+			vcpu_list_lk.try_reserve(additional)?;
+			vcpu_list_lk.resize_with(new_len, || None);
+		}
+		if vcpu_list_lk[vcpu_id].is_some()
+		{
+			return Err(Status::VCPU_ALREADY_CREATED);
 		}
 		info!("Using VPCB 0x{vpcb_hpa:X} for vCPU {vcpu_id}...");
 		vcpu_list_lk[vcpu_id] =
@@ -714,6 +720,13 @@ impl CvmHvOps for SvmHypervisor
 
 	fn set_mapping(&self, vm: CvmHandle, info: &CvmMapping, hpa_list: &[u64]) -> Result<(), Status>
 	{
+		// AMD-V does not support write-only or execute-only mappings.
+		let flags = info.flags;
+		if (flags.write() || flags.execute()) && !flags.read()
+		{
+			error!("Unsupported mapping permission: {flags:?}!");
+			return Err(Status::INVALID_PARAMETER);
+		}
 		if page_mult(hpa_list.len()) != info.size as usize
 		{
 			error!("The mapping size (0x{:X}) does not equal to HPA-list length (0x{:X})!", hpa_list.len(), info.size);
@@ -1028,7 +1041,7 @@ impl SvmCustomNptManagerL4
 		let s = self.pte[i].as_slice_mut();
 		s[pte_index] = NptPte::from_bits(0).with_user(true);
 		s[pte_index].set_present(flags.read());
-		s[pte_index].set_write(flags.read());
+		s[pte_index].set_write(flags.write());
 		s[pte_index].set_nx(!flags.execute());
 		s[pte_index].set_page_base(page_4kb_count(hpa));
 		Ok(())
@@ -1038,8 +1051,8 @@ impl SvmCustomNptManagerL4
 	{
 		for (i, &pa) in hpa.iter().enumerate()
 		{
-			info!("Mapping page {i} for GPA-Base: 0x{gpa:X}, HPA=0x{pa:X}");
-			self.set_pte_map(gpa + i as u64, pa, flags)?;
+			trace!("Mapping page {i} for GPA-Base: 0x{gpa:X}, HPA=0x{pa:X}");
+			self.set_pte_map(gpa + page_4kb_mult(i as u64), pa, flags)?;
 		}
 		Ok(())
 	}

@@ -201,8 +201,12 @@ impl SvmVcpu
 			}
 		};
 		let pages = ctxt.pages as usize;
+		if pages == 0
+		{
+			return Ok(Status::INVALID_PARAMETER);
+		}
 		let hpa_list_size = pages << 3;
-		if hpa_list_size < (context_size - size_of_val(&buff))
+		if context_size - size_of_val(&buff) < hpa_list_size
 		{
 			error!("Context is too small to contain HPA List!");
 			return Ok(Status::BUFFER_TOO_SMALL);
@@ -212,7 +216,7 @@ impl SvmVcpu
 			let hpa_list_buff = alloc::alloc::alloc(layout);
 			if hpa_list_buff.is_null()
 			{
-				return Ok(Status::BUFFER_TOO_SMALL);
+				return Ok(Status::INSUFFICIENT_RESOURCES);
 			}
 			let r = match self
 				.read_virt(context as u64 + size_of_val(&buff) as u64, slice::from_raw_parts_mut(hpa_list_buff, hpa_list_size))
@@ -244,7 +248,8 @@ impl SvmVcpu
 	{
 		check_context_size!(RunVcpu, context_size);
 		let mut buff: MaybeUninit<CvmHypercallRunVcpuContext> = MaybeUninit::uninit();
-		let ctxt = match self.read_virt(context as u64, unsafe { slice::from_raw_parts_mut(buff.as_mut_ptr().cast(), context_size) })
+		let ctxt = match self
+			.read_virt(context as u64, unsafe { slice::from_raw_parts_mut(buff.as_mut_ptr().cast(), size_of_val(&buff)) })
 		{
 			Ok(_) =>
 			unsafe { buff.assume_init_ref() },
