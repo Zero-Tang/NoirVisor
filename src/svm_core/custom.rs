@@ -39,7 +39,7 @@ use crate::{
 		nvbdk::*,
 		x86::{
 			crdr::{Cr0, Cr4, Dr6, Dr7},
-			interrupts::MACHINE_CHECK_ABORT,
+			interrupts::{DEBUG_FAULT_OR_TRAP, EventType, MACHINE_CHECK_ABORT, NMI_INTERRUPT, PAGE_FAULT},
 			msr::Efer,
 			rflags::Rflags,
 			xstate::BoxedXState,
@@ -257,6 +257,9 @@ impl SvmCustomVcpu
 		.with_skinit(true)
 		.with_xsetbv(true);
 
+	/// Exceptions that must always be intercepted for scheduler's sake.
+	const REQUIRED_EXCEPTION_BITMAP: u32 = (1 << MACHINE_CHECK_ABORT) | (1 << SECURITY_EXCEPTION_FAULT);
+
 	fn init_vmcb(&mut self)
 	{
 		let shared = self.shared.upgrade().unwrap();
@@ -265,7 +268,7 @@ impl SvmCustomVcpu
 		self.write_intercept_cr_readv(1 << 4);
 		self.write_intercept_cr_writev(1 << 4);
 		// #MC and #SX must be intercepted for scheduler's sake.
-		self.write_intercept_exception((1 << MACHINE_CHECK_ABORT) | (1 << SECURITY_EXCEPTION_FAULT));
+		self.write_intercept_exception(Self::REQUIRED_EXCEPTION_BITMAP);
 		// Intercept sensitive instructions.
 		self.write_intercept_vector1(Self::INITIAL_IV1);
 		self.write_intercept_vector2(Self::INITIAL_IV2);
@@ -509,11 +512,16 @@ impl SvmCustomVcpu
 			}
 			CVM_VCPU_OPTION_INTERCEPT_EXCEPTIONS =>
 			{
+				// Exceptions intercepted for scheduler's sake cannot be handled by the user hypervisor.
 				let Ok(bitmap) = u32::try_from(value)
 				else
 				{
 					return Err(Status::INVALID_PARAMETER);
 				};
+				if bitmap & Self::REQUIRED_EXCEPTION_BITMAP != 0
+				{
+					return Err(Status::INVALID_PARAMETER);
+				}
 				self.user_exception_bitmap = bitmap;
 				self.write_intercept_exception(Self::REQUIRED_EXCEPTION_BITMAP | bitmap);
 				Ok(())

@@ -308,10 +308,34 @@ pub struct MemoryAccessContext
 	pub flags: CvmMemoryAccessFlags,
 }
 
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct ExceptionExitContext
+{
+	/// The vector of the intercepted exception.
+	pub vector: u8,
+	/// If `true`, the `error_code` field is valid.
+	pub has_error_code: bool,
+	rsvd: u16,
+	/// The error code of the intercepted exception.
+	pub error_code: u32,
+	/// The payload of the exception. (e.g.: the faulting address of a #PF exception)
+	pub payload: u64,
+}
+
+impl ExceptionExitContext
+{
+	pub const fn new(vector: u8, has_error_code: bool, error_code: u32, payload: u64) -> Self
+	{
+		Self { vector, has_error_code, rsvd: 0, error_code, payload }
+	}
+}
+
 pub union ExitContextUnion
 {
 	pub io: IoExitContext,
 	pub mem: MemoryAccessContext,
+	pub exception: ExceptionExitContext,
 }
 
 impl Default for ExitContextUnion
