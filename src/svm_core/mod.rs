@@ -723,6 +723,7 @@ impl HypervisorEssentials for SvmHypervisor
 			vcpu.hypervisor = self as *mut Self as *mut c_void;
 			// Allocate XSAVE state size.
 			vcpu.host_xsave.init(self.xsave_size);
+			vcpu.cv_host_save.xstate.init(self.xsave_size);
 			vcpu.vcpu_id = i;
 			self.vcpus.push(vcpu);
 			self.ipi_mailboxes.push(IpiMailbox::new());

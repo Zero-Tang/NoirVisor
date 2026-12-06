@@ -41,6 +41,7 @@ use crate::{
 			interrupts::MACHINE_CHECK_ABORT,
 			msr::Efer,
 			rflags::Rflags,
+			xstate::BoxedXState,
 		},
 	},
 };
@@ -56,6 +57,10 @@ pub struct SvmCvHostVcpuState
 	pub dr1: u64,
 	pub dr2: u64,
 	pub dr3: u64,
+	/// The XCR0 of the subverted host while a CVM vCPU is running.
+	pub xcr0: u64,
+	/// The extended states of the subverted host while a CVM vCPU is running.
+	pub xstate: BoxedXState,
 	pub from_vcpu: Option<(CvmHandle, u32)>,
 }
 
@@ -69,25 +74,51 @@ impl Default for SvmCvHostVcpuState
 
 impl SvmVcpu
 {
+	/// Copies the extended states between the XSAVE area on the stack top and the specified buffers.
+	///
+	/// The assembly part saves the extended states into the XSAVE area on the stack top upon VM-Exit,
+	/// and restores them from the same area before resuming the guest. Therefore, swapping the contents
+	/// of the area effectively switches the extended states.
+	fn swap_xstate(&mut self, save_to: *mut u8, load_from: *const u8, size: usize)
+	{
+		let area: *mut u8 = self.get_stack_top().xsave_state.cast();
+		unsafe {
+			core::ptr::copy_nonoverlapping(area, save_to, size);
+			core::ptr::copy_nonoverlapping(load_from, area, size);
+		}
+	}
+
+	fn cv_xstate_size(&self, cvcpu: &SvmCustomVcpu) -> usize
+	{
+		self.host_xsave.size().min(self.cv_host_save.xstate.size()).min(cvcpu.state.xsaves_state.size())
+	}
+
 	pub(super) fn switch_world_to_guest(&mut self, cvcpu: &mut SvmCustomVcpu)
 	{
+		// Synchronize the state from VPCB at first, so that the registers modified by the user hypervisor take effect.
+		cvcpu.state.sync_from_vpcb(unsafe { &mut *cvcpu.vpcb });
 		// Save states not defined in VMCB.
 		self.cv_host_save.gpr = self.get_stack_top().gpr_state;
+		self.cv_host_save.xcr0 = self.get_stack_top().guest_xcr0;
 		self.cv_host_save.dr0 = read_dr0();
 		self.cv_host_save.dr1 = read_dr1();
 		self.cv_host_save.dr2 = read_dr2();
 		self.cv_host_save.dr3 = read_dr3();
 		// Load states not defined in VMCB.
 		self.get_stack_top_mut().gpr_state = cvcpu.state.gpr;
+		self.get_stack_top_mut().guest_xcr0 = cvcpu.state.xcrs.xcr0;
 		write_dr0(cvcpu.state.drs.dr0);
 		write_dr1(cvcpu.state.drs.dr1);
 		write_dr2(cvcpu.state.drs.dr2);
 		write_dr3(cvcpu.state.drs.dr3);
-		// XSAVE State's save/load will be defered to assembly part.
-		// Synchronize the state from VPCB.
-		cvcpu.state.sync_from_vpcb(unsafe { &mut *cvcpu.vpcb });
+		// Switch the extended states. The assembly part will load them from the stack top.
+		let size = self.cv_xstate_size(cvcpu);
+		let host_buff = self.cv_host_save.xstate.as_mut_ptr();
+		self.swap_xstate(host_buff, cvcpu.state.xsaves_state.as_ptr(), size);
 		// Synchronize the state into VMCB.
 		cvcpu.sync_to_vmcb();
+		// Deliver the requested events.
+		cvcpu.prepare_event_injection();
 		// Switch VMCB.
 		self.get_stack_top_mut().guest_vmcb_pa = cvcpu.vmcb.phys;
 		self.get_stack_top_mut().custom_vcpu = (&raw mut *cvcpu).cast();
@@ -101,18 +132,26 @@ impl SvmVcpu
 	{
 		// Save states not defined in VMCB.
 		cvcpu.state.gpr = self.get_stack_top().gpr_state;
+		cvcpu.state.xcrs.xcr0 = self.get_stack_top().guest_xcr0;
 		cvcpu.state.drs.dr0 = read_dr0();
 		cvcpu.state.drs.dr1 = read_dr1();
 		cvcpu.state.drs.dr2 = read_dr2();
 		cvcpu.state.drs.dr3 = read_dr3();
 		// Load states not defined in VMCB.
 		self.get_stack_top_mut().gpr_state = self.cv_host_save.gpr;
+		self.get_stack_top_mut().guest_xcr0 = self.cv_host_save.xcr0;
 		write_dr0(self.cv_host_save.dr0);
 		write_dr1(self.cv_host_save.dr1);
 		write_dr2(self.cv_host_save.dr2);
 		write_dr3(self.cv_host_save.dr3);
+		// Switch the extended states. The assembly part will load them from the stack top.
+		let size = self.cv_xstate_size(cvcpu);
+		let host_buff = self.cv_host_save.xstate.as_ptr();
+		self.swap_xstate(cvcpu.state.xsaves_state.as_mut_ptr(), host_buff, size);
 		// Synchronize the state from VMCB.
 		cvcpu.sync_from_vmcb();
+		// Report the interruptibility of the vCPU.
+		cvcpu.report_vcpu_state();
 		// Synchronize the state into VPCB.
 		cvcpu.state.sync_to_vpcb(unsafe { &mut *cvcpu.vpcb });
 		// Switch VMCB.
@@ -323,6 +362,31 @@ impl SvmCustomVcpu
 		self.write_tlb_control(TLB_CONTROL_FLUSH_GUEST_TLB);
 	}
 
+
+	/// Reports the interruptibility of the vCPU into the VPCB.
+	fn report_vcpu_state(&mut self)
+	{
+		let shadow = self.read_guest_interrupt().interrupt_shadow();
+		let state = CvmVcpuStateFlags::new()
+			.with_interrupt_shadow(shadow)
+			.with_interruptible(self.is_interruptible())
+			.with_event_pending(self.pending_event.is_some());
+		self.vpcb_mut().vcpu_state = state;
+	}
+
+	/// Consumes the rescission request from the user hypervisor.
+	pub(super) fn take_rescission(&mut self) -> bool
+	{
+		unsafe {
+			let p = &raw mut (*self.vpcb).request_rescission;
+			let r = read_volatile(p);
+			if r
+			{
+				write_volatile(p, false);
+			}
+			r
+		}
+	}
 	/// Sets an option of the vCPU.
 	pub(super) fn set_option(&mut self, option: u32, value: u64) -> Result<(), Status>
 	{

@@ -46,7 +46,10 @@ impl CvmX86Vcpu
 {
 	pub fn new() -> Result<Self, AllocError>
 	{
-		let xsave = BoxedXState::try_new(0x340)?;
+		let mut xsave = BoxedXState::try_new(0x340)?;
+		// Initialize the x87 and SSE states with the reset value.
+		xsave.fxstate_mut().fcw = 0x37F;
+		xsave.fxstate_mut().mxcsr = 0x1F80;
 		Ok(Self {
 			gpr: GprState {
 				rax: 0,
@@ -94,7 +97,7 @@ impl CvmX86Vcpu
 				gsswap: 0,
 				debug_ctrl: 0,
 			},
-			xcrs: XcrState { xcr0: 0 },
+			xcrs: XcrState { xcr0: 1 },
 			rflags: 2,
 			rip: 0xFFF0,
 			tsc: 0,
