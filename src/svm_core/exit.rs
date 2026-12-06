@@ -621,6 +621,9 @@ unsafe extern "win64" fn nvc_svm_exit_handler(stack: *mut SvmStackTop)
 				}
 			}
 			vcpu.cv_host_save.from_vcpu = None;
+			// An INIT signal (redirected as #SX) may arrive while the CVM guest is running.
+			// Emulate it after the CVM vCPU is unlocked, since the processor will wait for Startup-IPI.
+			vcpu.process_init_signal(unsafe { &mut *stack });
 		}
 		vcpu.write_rax(gpr.rax);
 		vcpu.write_rsp(gpr.rsp);
