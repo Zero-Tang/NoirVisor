@@ -27,6 +27,7 @@ pub const IOCTL_CODE_VM_SET_MEMORY_REGION: usize = 0x12;
 
 pub const IOCTL_CODE_VCPU_RUN: usize = 0x20;
 pub const IOCTL_CODE_VCPU_REQUEST_EVENT: usize = 0x21;
+pub const IOCTL_CODE_VCPU_SET_OPTION: usize = 0x22;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -160,6 +161,25 @@ pub struct CvmRequestEventInputBuffer
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct CvmRequestEventOutputBuffer
+{
+	pub version: u32,
+	pub status: Status,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct CvmSetVcpuOptionInputBuffer
+{
+	pub version: u32,
+	pub vm_handle: CvmHandle,
+	pub vcpu_id: u32,
+	pub option: u32,
+	pub value: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct CvmSetVcpuOptionOutputBuffer
 {
 	pub version: u32,
 	pub status: Status,

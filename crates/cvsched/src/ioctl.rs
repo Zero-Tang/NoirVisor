@@ -290,6 +290,28 @@ pub unsafe fn dispatch_request_event(in_buff: *const c_void, in_size: usize, out
 	}
 }
 
+/// The `dispatch_set_vcpu_option` function sets an option of a virtual processor.
+///
+/// ## Safety
+/// This function is safe if and only if all pointers and lengths are valid.
+pub unsafe fn dispatch_set_vcpu_option(in_buff: *const c_void, in_size: usize, out_buff: *mut c_void, out_size: usize) -> Status
+{
+	check_buffer_args!(in_size, out_size, SetVcpuOption);
+	let in_buff: &CvmSetVcpuOptionInputBuffer = unsafe { &*in_buff.cast() };
+	match VM_LIST.read().get(in_buff.vm_handle.0 as usize)
+	{
+		Some(arc_vm) =>
+		{
+			let vm = arc_vm.read();
+			let st = vm.set_vcpu_option(in_buff.vcpu_id, in_buff.option, in_buff.value);
+			let out_buff: &mut CvmSetVcpuOptionOutputBuffer = unsafe { &mut *out_buff.cast() };
+			out_buff.status = st;
+			st
+		}
+		None => Status::INVALID_PARAMETER,
+	}
+}
+
 unsafe fn dispatch_io_unknown(_in_buff: *const c_void, _in_size: usize, _out_buff: *mut c_void, _out_size: usize) -> Status
 {
 	Status::DISPATCH_FAILURE
@@ -309,6 +331,7 @@ static DISPATCHER_GROUP: [IoDispatchFn; IOCTL_CODE_MAX] = {
 	x[IOCTL_CODE_VM_SET_MEMORY_REGION] = dispatch_set_memory_region;
 	x[IOCTL_CODE_VCPU_RUN] = dispatch_run_vcpu;
 	x[IOCTL_CODE_VCPU_REQUEST_EVENT] = dispatch_request_event;
+	x[IOCTL_CODE_VCPU_SET_OPTION] = dispatch_set_vcpu_option;
 	x
 };
 

@@ -196,3 +196,20 @@ pub unsafe extern "C" fn ncv_request_event(
 		platform::do_ioctl(IOCTL_CODE_VCPU_REQUEST_EVENT, &raw const in_buff, out_buff)
 	}
 }
+
+/// ## `ncv_set_vcpu_option`
+/// This API sets an option of the target vCPU. /// See the `CVM_VCPU_OPTION_*` constants for available options.
+///
+/// ## Safety
+/// This function is unsafe because it's FFI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncv_set_vcpu_option(vm_handle: CvmHandle, vcpu_id: u32, option: u32, value: u64) -> Status
+{
+	let in_buff = CvmSetVcpuOptionInputBuffer { version: IOCTL_CURRENT_VERSION, vm_handle, vcpu_id, option, value };
+	let mut out_buff: MaybeUninit<CvmSetVcpuOptionOutputBuffer> = MaybeUninit::uninit();
+	unsafe {
+		let out_buff = out_buff.assume_init_mut();
+		out_buff.version = IOCTL_CURRENT_VERSION;
+		platform::do_ioctl(IOCTL_CODE_VCPU_SET_OPTION, &raw const in_buff, out_buff)
+	}
+}

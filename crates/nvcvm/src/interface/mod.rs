@@ -125,6 +125,11 @@ pub struct CvmRequestedEvent
 	pub payload: u64,
 }
 
+/// Intercept the `cpuid` instruction and deliver it to the user hypervisor. /// Value: `0` to let NoirVisor handle `cpuid`, non-zero to intercept `cpuid`.
+pub const CVM_VCPU_OPTION_INTERCEPT_CPUID: u32 = 0;
+/// Intercept exceptions and deliver them to the user hypervisor. /// Value: bitmap of exception vectors to be intercepted. Only the lower 32 bits are used.
+pub const CVM_VCPU_OPTION_INTERCEPT_EXCEPTIONS: u32 = 1;
+
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 #[repr(C)]
 pub struct InterceptCode(pub u32);

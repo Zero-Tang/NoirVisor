@@ -140,8 +140,17 @@ impl SvmCustomVcpu
 		host_vcpu.switch_world_to_host(self);
 	}
 
-	fn handle_cpuid(&mut self, _host_vcpu: &mut SvmVcpu)
+	fn handle_cpuid(&mut self, host_vcpu: &mut SvmVcpu)
 	{
+		if self.intercept_cpuid
+		{
+			// The user hypervisor wants to handle the cpuid instruction.
+			let vpcb = self.vpcb_mut();
+			vpcb.intercept_code = InterceptCode::CPUID_INSTRUCTION;
+			vpcb.exit_context.next_rip = self.read_next_rip();
+			host_vcpu.switch_world_to_host(self);
+			return;
+		}
 		// Dispatch it to the shared cpuid handler.
 		let handler_fn = dispatch_cpuid_handler(self.read_rax() as u32);
 		handler_fn(self);

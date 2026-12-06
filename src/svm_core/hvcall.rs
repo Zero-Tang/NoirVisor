@@ -292,6 +292,25 @@ impl SvmVcpu
 		error!("Request-Event is not supported!");
 		Ok(Status::NOT_IMPLEMENTED)
 	}
+
+	fn hvcall_set_vcpu_option(&mut self, context: *mut c_void, context_size: usize) -> Result<Status, (u8, Option<u32>)>
+	{
+		check_context_size!(SetVcpuOption, context_size);
+		let mut buff: MaybeUninit<CvmHypercallSetVcpuOptionContext> = MaybeUninit::uninit();
+		let ctxt = match self
+			.read_virt(context as u64, unsafe { slice::from_raw_parts_mut(buff.as_mut_ptr().cast(), size_of_val(&buff)) })
+		{
+			Ok(_) =>
+			unsafe { buff.assume_init_ref() },
+			Err((code, fault_va)) =>
+			{
+				error!("Page-Fault while reading from CVM-Hypercall Context! CR2: 0x{fault_va:X}, Code: {code}");
+				self.write_cr2(fault_va);
+				return Err((PAGE_FAULT, Some(code.into_bits())));
+			}
+		};
+		Ok(self.with_cv_vcpu(ctxt.handle, ctxt.vcpu_id, |cvcpu| cvcpu.set_option(ctxt.option, ctxt.value)))
+	}
 }
 
 pub(super) type SvmHypercallHandler = fn(&mut SvmVcpu, context: *mut c_void, context_size: usize) -> Result<Status, (u8, Option<u32>)>;
@@ -313,6 +332,7 @@ static SVM_HYPERCALL_HANDLER_CVM: [SvmHypercallHandler; 0x30] = {
 	set(&mut x, CVM_HYPERCALL_SET_MAPPING, SvmVcpu::hvcall_set_mapping);
 	set(&mut x, CVM_HYPERCALL_RUN_VCPU, SvmVcpu::hvcall_run_vcpu);
 	set(&mut x, CVM_HYPERCALL_REQUEST_EVENT, SvmVcpu::hvcall_request_event);
+	set(&mut x, CVM_HYPERCALL_SET_VCPU_OPTION, SvmVcpu::hvcall_set_vcpu_option);
 	x
 };
 

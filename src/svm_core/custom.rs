@@ -146,6 +146,12 @@ pub struct SvmCustomVcpu
 	/// The VPCB of the vCPU.
 	pub(super) vpcb: *mut Vpcb,
 	apic_backing: Option<MemoryDescriptor<1, c_void>>,
+	/// The event requested by the user hypervisor, yet to be delivered, along with its payload.
+	pub(super) pending_event: Option<(EventInjection, u64)>,
+	/// Deliver `cpuid` instructions to the user hypervisor.
+	pub(super) intercept_cpuid: bool,
+	/// Exceptions to be delivered to the user hypervisor.
+	pub(super) user_exception_bitmap: u32,
 	current_as_id: u32,
 	proc_id: u32,
 	apic_id: u32,
@@ -177,6 +183,9 @@ impl SvmCustomVcpu
 			decoded_instruction: Instruction::new([0; 15]),
 			shadow_bits: SvmCustomVcpuShadowedState::new(),
 			apic_backing: None,
+			pending_event: None,
+			intercept_cpuid: false,
+			user_exception_bitmap: 0,
 			current_as_id: CVM_MAPPING_ASID_DEFAULT,
 			proc_id: u32::MAX,
 			apic_id: vcpu_id,
@@ -312,6 +321,36 @@ impl SvmCustomVcpu
 		// Force a full flush.
 		self.write_clean_field(VmcbCleanField::NONE_CACHED);
 		self.write_tlb_control(TLB_CONTROL_FLUSH_GUEST_TLB);
+	}
+
+	/// Sets an option of the vCPU.
+	pub(super) fn set_option(&mut self, option: u32, value: u64) -> Result<(), Status>
+	{
+		match option
+		{
+			CVM_VCPU_OPTION_INTERCEPT_CPUID =>
+			{
+				self.intercept_cpuid = value != 0;
+				Ok(())
+			}
+			CVM_VCPU_OPTION_INTERCEPT_EXCEPTIONS =>
+			{
+				let Ok(bitmap) = u32::try_from(value)
+				else
+				{
+					return Err(Status::INVALID_PARAMETER);
+				};
+				self.user_exception_bitmap = bitmap;
+				self.write_intercept_exception(Self::REQUIRED_EXCEPTION_BITMAP | bitmap);
+				Ok(())
+			}
+			_ => Err(Status::INVALID_PARAMETER),
+		}
+	}
+
+	pub(super) fn vpcb_mut<'a>(&mut self) -> &'a mut Vpcb
+	{
+		unsafe { &mut *self.vpcb }
 	}
 
 	pub(super) fn translate(&self, gpa: u64) -> Option<(u64, bool, bool)>
