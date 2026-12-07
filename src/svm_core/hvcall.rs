@@ -292,9 +292,8 @@ impl SvmVcpu
 		// Save the VM-Handle and vCPU ID.
 		self.cv_host_save.from_vcpu = Some((CvmHandle(ctxt.handle), ctxt.vcpu_id));
 		// We need to circumvent the RAII in order to keep the vCPU's mutex locked.
+		// The status code is written into the rax of the host by the hypercall dispatcher.
 		self.switch_world_to_guest(spin::MutexGuard::leak(vcpu_lk));
-		// We did not save the success code in the rax yet. Do it here.
-		self.cv_host_save.gpr.rax = Status::SUCCESS.0 as u64;
 		Ok(Status::SUCCESS)
 	}
 

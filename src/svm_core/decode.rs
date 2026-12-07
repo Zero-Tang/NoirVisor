@@ -36,14 +36,12 @@ impl EmulatorOps for SvmVcpu
 {
 	fn get_gpr(&self, gpr_index: usize) -> u64
 	{
-		let stk_top = self.get_stack_top();
-		stk_top.gpr_state.read(gpr_index).unwrap()
+		self.host_gpr().read(gpr_index).unwrap()
 	}
 
 	fn set_gpr(&mut self, gpr_index: usize, value: u64)
 	{
-		let stk_top = self.get_stack_top_mut();
-		stk_top.gpr_state.write(gpr_index, value);
+		self.host_gpr_mut().write(gpr_index, value);
 	}
 
 	fn get_seg_selector(&self, seg_index: usize) -> u16
@@ -271,12 +269,12 @@ impl EmulatorOps for SvmCustomVcpu
 {
 	fn get_gpr(&self, gpr_index: usize) -> u64
 	{
-		self.state.gpr.read(gpr_index).unwrap()
+		self.gpr().read(gpr_index).unwrap()
 	}
 
 	fn set_gpr(&mut self, gpr_index: usize, value: u64)
 	{
-		self.state.gpr.write(gpr_index, value);
+		self.gpr_mut().write(gpr_index, value);
 	}
 
 	fn get_seg_selector(&self, seg_index: usize) -> u16

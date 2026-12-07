@@ -75,6 +75,24 @@ impl Default for SvmCvHostVcpuState
 
 impl SvmVcpu
 {
+	/// Returns the GPR state of the subverted host, wherever it currently lives.
+	///
+	/// While a CVM vCPU is scheduled, the GPR state on the stack belongs to the CVM vCPU,
+	/// and the GPR state of the subverted host is saved in `cv_host_save`.
+	#[inline(always)]
+	pub(super) fn host_gpr(&self) -> &GprState
+	{
+		let stack_top = self.get_stack_top();
+		if stack_top.custom_vcpu.is_null() { &stack_top.gpr_state } else { &self.cv_host_save.gpr }
+	}
+
+	/// Returns the mutable GPR state of the subverted host, wherever it currently lives.
+	#[inline(always)]
+	pub(super) fn host_gpr_mut(&mut self) -> &mut GprState
+	{
+		if self.get_stack_top().custom_vcpu.is_null() { &mut self.get_stack_top_mut().gpr_state } else { &mut self.cv_host_save.gpr }
+	}
+
 	/// Copies the extended states between the XSAVE area on the stack top and the specified buffers.
 	///
 	/// The assembly part saves the extended states into the XSAVE area on the stack top upon VM-Exit,
@@ -107,6 +125,8 @@ impl SvmVcpu
 		self.cv_host_save.dr3 = read_dr3();
 		// Load states not defined in VMCB.
 		self.get_stack_top_mut().gpr_state = cvcpu.state.gpr;
+		// The GPRs of the vCPU live on the stack until the world is switched back to the host.
+		cvcpu.gpr_state = &raw mut self.get_stack_top_mut().gpr_state;
 		self.get_stack_top_mut().guest_xcr0 = cvcpu.state.xcrs.xcr0;
 		write_dr0(cvcpu.state.drs.dr0);
 		write_dr1(cvcpu.state.drs.dr1);
@@ -132,7 +152,9 @@ impl SvmVcpu
 	pub(super) fn switch_world_to_host(&mut self, cvcpu: &mut SvmCustomVcpu)
 	{
 		// Save states not defined in VMCB.
+		// Note: the rax and rsp on the stack are already loaded from VMCB by the exit handler.
 		cvcpu.state.gpr = self.get_stack_top().gpr_state;
+		cvcpu.gpr_state = null_mut();
 		cvcpu.state.xcrs.xcr0 = self.get_stack_top().guest_xcr0;
 		cvcpu.state.drs.dr0 = read_dr0();
 		cvcpu.state.drs.dr1 = read_dr1();
@@ -185,6 +207,11 @@ pub struct SvmCustomVcpu
 	vmcb: MemoryDescriptor<1, c_void>,
 	/// The VPCB of the vCPU.
 	pub(super) vpcb: *mut Vpcb,
+	/// The GPR state on the stack of the host vCPU while this vCPU is running. Null if this vCPU is not running.
+	///
+	/// While the vCPU is running, its GPRs live on the stack instead of `state.gpr`, so that the VM-Exit handlers
+	/// do not have to copy the GPRs back and forth.
+	gpr_state: *mut GprState,
 	apic_backing: Option<MemoryDescriptor<1, c_void>>,
 	/// The event requested by the user hypervisor, yet to be delivered, along with its payload.
 	pub(super) pending_event: Option<(EventInjection, u64)>,
@@ -218,6 +245,7 @@ impl SvmCustomVcpu
 		let mut vcpu = Self {
 			vmcb,
 			vpcb,
+			gpr_state: null_mut(),
 			state,
 			shared: Arc::downgrade(shared),
 			decoded_instruction: Instruction::new([0; 15]),
@@ -287,8 +315,7 @@ impl SvmCustomVcpu
 
 	fn sync_from_vmcb(&mut self)
 	{
-		self.state.gpr.rax = self.read_rax();
-		self.state.gpr.rsp = self.read_rsp();
+		// Note: GPRs (including rax and rsp) are synchronized into `self.state.gpr` by `switch_world_to_host`.
 		self.state.rflags = self.read_rflags().into_bits();
 		self.state.rip = self.read_rip();
 
@@ -528,6 +555,20 @@ impl SvmCustomVcpu
 			}
 			_ => Err(Status::INVALID_PARAMETER),
 		}
+	}
+
+	/// Returns the GPR state of the vCPU, wherever it currently lives.
+	#[inline(always)]
+	pub(super) fn gpr(&self) -> &GprState
+	{
+		if self.gpr_state.is_null() { &self.state.gpr } else { unsafe { &*self.gpr_state } }
+	}
+
+	/// Returns the mutable GPR state of the vCPU, wherever it currently lives.
+	#[inline(always)]
+	pub(super) fn gpr_mut(&mut self) -> &mut GprState
+	{
+		if self.gpr_state.is_null() { &mut self.state.gpr } else { unsafe { &mut *self.gpr_state } }
 	}
 
 	pub(super) fn vpcb_mut<'a>(&mut self) -> &'a mut Vpcb

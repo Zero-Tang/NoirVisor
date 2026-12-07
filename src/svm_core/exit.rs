@@ -429,7 +429,7 @@ impl SvmVcpu
 			self.inject_event(INVALID_OPCODE_FAULT, EventType::HardwareException, None, true);
 			return;
 		}
-		let gpr_state = &mut context.gpr_state;
+		let gpr_state = &context.gpr_state;
 		let vmmcall_func = gpr_state.rcx as u32;
 		let handler_fn = dispatch_hypercall(vmmcall_func);
 		match handler_fn(self, gpr_state.rdx as *mut c_void, gpr_state.r8 as usize)
@@ -437,7 +437,8 @@ impl SvmVcpu
 			Ok(st) =>
 			{
 				// This hypercall is known. Put status in rax register.
-				gpr_state.rax = st.0 as u64;
+				// If the hypercall switched the world to a CVM guest, the rax of the host is saved elsewhere.
+				self.host_gpr_mut().rax = st.0 as u64;
 				self.advance_rip();
 			}
 			Err((vector, error_code)) =>
@@ -596,6 +597,7 @@ unsafe extern "win64" fn nvc_svm_exit_handler(stack: *mut SvmStackTop)
 		// Handle the VM-Exit!
 		gpr.rax = cvcpu.read_rax();
 		gpr.rsp = cvcpu.read_rsp();
+		// Note: the CVM handlers operate on the GPR state on the stack by reference. See `SvmCustomVcpu::gpr`.
 		cvcpu.decoded_instruction.clear();
 		decoder(cvcpu);
 		handler(cvcpu, vcpu);

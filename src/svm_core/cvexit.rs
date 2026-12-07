@@ -298,16 +298,18 @@ impl SvmCustomVcpu
 	fn handle_msr(&mut self, _host_vcpu: &mut SvmVcpu)
 	{
 		// Dispatch it to the shared MSR handler.
-		let index = self.state.gpr.rcx as u32;
+		let gpr = self.gpr();
+		let index = gpr.rcx as u32;
 		let write = self.read_exit_info1() != 0;
-		let mut value = (self.state.gpr.rax & u32::MAX as u64) | (self.state.gpr.rdx << 32);
+		let mut value = (gpr.rax & u32::MAX as u64) | (gpr.rdx << 32);
 		if handle_msr(self, index, write, &mut value)
 		{
 			if !write
 			{
 				// The processor clears the higher 32 bits of RAX and RDX.
-				self.state.gpr.rax = value & u32::MAX as u64;
-				self.state.gpr.rdx = value >> 32;
+				let gpr = self.gpr_mut();
+				gpr.rax = value & u32::MAX as u64;
+				gpr.rdx = value >> 32;
 			}
 			// No exceptions happened. Advance the rip.
 			self.advance_rip();
@@ -327,8 +329,9 @@ impl SvmCustomVcpu
 			self.inject_event(INVALID_OPCODE_FAULT, EventType::HardwareException, None, true);
 			return;
 		}
-		let index = self.state.gpr.rcx as u32;
-		let value = Xcr0::from_bits((self.state.gpr.rax & u32::MAX as u64) | (self.state.gpr.rdx << 32));
+		let gpr = self.gpr();
+		let index = gpr.rcx as u32;
+		let value = Xcr0::from_bits((gpr.rax & u32::MAX as u64) | (gpr.rdx << 32));
 		// Only the components managed by the hypervisor (i.e.: those in host XCR0) can be enabled.
 		let supported = host_vcpu.get_stack_top().host_xcr0;
 		// x87 must be enabled in xcr0 in whatever circumstances.
