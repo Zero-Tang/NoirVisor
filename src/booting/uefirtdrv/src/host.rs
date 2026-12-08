@@ -133,8 +133,8 @@ extern "C" fn noir_alloc_2mb_page() -> *mut c_void
 	{
 		Ok(p) =>
 		{
-			// Get aligned address at 2MiB boundary.
-			let aligned_ptr = (p & PAGE_2MB_MASK_HI) + PAGE_2MB_SIZE;
+			// Get aligned address at 2MiB boundary. The 4MiB allocation always contains an aligned 2MiB page.
+			let aligned_ptr = (p + PAGE_2MB_MASK_LO) & PAGE_2MB_MASK_HI;
 			// Release left-side pages.
 			let left_size = (aligned_ptr - p) >> PAGE_SHIFT;
 			if left_size != 0
@@ -143,11 +143,11 @@ extern "C" fn noir_alloc_2mb_page() -> *mut c_void
 					free_pages(p, left_size as usize);
 				}
 			}
-			// Release right-side pages.
+			// Release right-side pages, which start right after the aligned 2MiB page.
 			let right_size = (p + PAGE_2MB_SIZE - aligned_ptr) >> PAGE_SHIFT;
 			if right_size != 0
 			{
-				let right_ptr = p + PAGE_2MB_SIZE * 2 - aligned_ptr;
+				let right_ptr = aligned_ptr + PAGE_2MB_SIZE;
 				unsafe {
 					free_pages(right_ptr, right_size as usize);
 				}
@@ -167,7 +167,7 @@ extern "C" fn noir_alloc_2mb_page() -> *mut c_void
 extern "C" fn noir_free_2mb_page(virtual_address: *mut c_void)
 {
 	unsafe {
-		free_pages(virtual_address as u64, PAGE_2MB_SIZE as usize);
+		free_pages(virtual_address as u64, (PAGE_2MB_SIZE >> PAGE_SHIFT) as usize);
 	}
 }
 

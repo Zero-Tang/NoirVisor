@@ -3,5 +3,6 @@
 	"QemuDebugConPortNumber":233,
 	"CpuidPresence":true,
 	"NestedVirtualization":false,
-	"EnableIommu":true
+	"EnableIommu":true,
+	"ReservedLargePages":8
 }

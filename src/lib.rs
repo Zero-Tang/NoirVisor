@@ -221,6 +221,20 @@ extern "C" fn nvc_build_hypervisor() -> Status
 	if let Some(mut hypervisor) = hv
 	{
 		use xpf_core::allocator::*;
+		// Reserve the large pages requested by the configuration.
+		let reserve_count = unsafe { xpf_core::nvbdk::noir_query_reserved_large_pages() } as usize;
+		if reserve_count != 0
+		{
+			let reserved = reserve_large_pages(reserve_count);
+			if reserved < reserve_count
+			{
+				warn!("Only {reserved} of {reserve_count} requested large pages are reserved!");
+			}
+			else
+			{
+				info!("Reserved {reserved} large pages!");
+			}
+		}
 		// Subvert the system.
 		let st = hypervisor.subvert_system();
 		// set_alloc_checker(true);

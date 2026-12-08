@@ -139,6 +139,13 @@ extern "C" fn noir_query_enabled_features_in_system() -> u64
 	features
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn noir_query_reserved_large_pages() -> u32
+{
+	let configs = ConfigurationList::ref_global();
+	configs.query("ReservedLargePages").map(|record| record.unwrap_integer(0)).unwrap_or(0)
+}
+
 // There is no point to import an ACPI library just for this definition.
 #[repr(C, packed)]
 struct Acpi20RootSystemDescriptionPointer
