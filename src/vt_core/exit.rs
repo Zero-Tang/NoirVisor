@@ -15,7 +15,9 @@ use core::ffi::c_void;
 use log::*;
 use pastey::paste;
 
-use super::{VtStackTop, VtVcpu, hvcall::dispatch_hypercall, ia32::msr::*, vmcs::*};
+use super::{
+	VtStackTop, VtVcpu, custom::VtCustomVcpu, cvexit::dispatch_cvexit_handler, hvcall::dispatch_hypercall, ia32::msr::*, vmcs::*,
+};
 use crate::{
 	cvm_core::x86::{cpuid::dispatch_cpuid_handler, msr::handle_msr},
 	disasm::emulator::{EmulatorOps, Instruction},
@@ -293,16 +295,19 @@ impl VtVcpu
 
 	fn handle_vmcall(&mut self, context: &mut VtStackTop)
 	{
-		let gpr_state = &mut context.gpr_state;
-		let vmcall_func = gpr_state.rcx as u32;
+		let vmcall_func = context.gpr_state.rcx as u32;
 		let handler_fn = dispatch_hypercall(vmcall_func);
-		match handler_fn(self, gpr_state.rdx as *mut c_void, gpr_state.r8 as usize)
+		match handler_fn(self, context.gpr_state.rdx as *mut c_void, context.gpr_state.r8 as usize)
 		{
 			Ok(st) =>
 			{
 				// This hypercall is known.
-				gpr_state.rax = st.0 as u64;
-				self.advance_rip();
+				// If the hypercall switched the world to a CVM guest, it has already completed the hypercall for the host.
+				if context.custom_vcpu.is_null()
+				{
+					context.gpr_state.rax = st.0 as u64;
+					self.advance_rip();
+				}
 			}
 			Err((vector, error_code)) =>
 			unsafe {
@@ -613,15 +618,54 @@ unsafe extern "win64" fn nvc_vt_exit_handler(context: *mut VtStackTop)
 {
 	let ctxt = unsafe { &mut *context };
 	let vcpu = unsafe { &mut *ctxt.vcpu };
-	// Reset the cached context.
-	vcpu.cached_ctxt.reset();
-	// Save rsp.
-	ctxt.gpr_state.rsp = vcpu.cached_ctxt.rsp;
-	// Put rsp and rip to the interrupt frame.
-	ctxt.guest_frame.return_rsp = vcpu.cached_ctxt.rsp;
-	ctxt.guest_frame.return_rip = vcpu.cached_ctxt.rip;
-	let handler = dispatch_handler(vcpu.cached_ctxt.exit_reason);
-	handler(vcpu, ctxt);
+	if ctxt.custom_vcpu.is_null()
+	{
+		// Reset the cached context.
+		vcpu.cached_ctxt.reset();
+		// Save rsp.
+		ctxt.gpr_state.rsp = vcpu.cached_ctxt.rsp;
+		// Put rsp and rip to the interrupt frame.
+		ctxt.guest_frame.return_rsp = vcpu.cached_ctxt.rsp;
+		ctxt.guest_frame.return_rip = vcpu.cached_ctxt.rip;
+		let handler = dispatch_handler(vcpu.cached_ctxt.exit_reason);
+		handler(vcpu, ctxt);
+		if !ctxt.custom_vcpu.is_null()
+		{
+			// The world is switched to a CVM guest, which is ready to be launched.
+			return;
+		}
+	}
+	else
+	{
+		let cvcpu: &mut VtCustomVcpu = unsafe { &mut *ctxt.custom_vcpu.cast() };
+		cvcpu.cached_ctxt.reset();
+		// Note: the CVM handlers operate on the GPR state on the stack by reference.
+		ctxt.gpr_state.rsp = cvcpu.cached_ctxt.rsp;
+		// The VM-Exit might occur during event delivery. Re-inject that event first.
+		cvcpu.handle_idt_vectoring();
+		let handler = dispatch_cvexit_handler(cvcpu.cached_ctxt.exit_reason);
+		handler(cvcpu, vcpu);
+		if !ctxt.custom_vcpu.is_null() && vcpu.host_nmi.load(core::sync::atomic::Ordering::Acquire)
+		{
+			// The host took an NMI while handling this VM-Exit. Let the subverted host handle it.
+			cvcpu.vpcb_mut().intercept_code = nvcvm::interface::InterceptCode::SCHEDULER_EXIT;
+			vcpu.switch_world_to_host(cvcpu);
+		}
+		if !ctxt.custom_vcpu.is_null()
+		{
+			// Keep running the CVM guest.
+			cvcpu.cached_ctxt.flush();
+			// The flush may overwrite the "NMI-window exiting" set by an NMI that arrived in the meantime.
+			if vcpu.host_nmi.load(core::sync::atomic::Ordering::Acquire)
+			{
+				cvcpu.cached_ctxt.request_nmi_window_now();
+			}
+			return;
+		}
+		// The world is switched back to the subverted host. Unlock the CVM vCPU.
+		vcpu.unlock_from_vcpu();
+		vcpu.cached_ctxt.reset();
+	}
 	// INIT discards pending events. Handle it after the VM-Exit is handled.
 	vcpu.process_init_signal(ctxt);
 	// Deliver the NMIs taken by the host and those held pending.

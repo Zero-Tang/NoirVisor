@@ -67,6 +67,19 @@ unsafe extern "C" {
 	fn nvc_vt_unblock_nmi();
 }
 
+/// ## `unblock_nmi` function
+/// Unblock NMIs in the host. A VM-Exit due to NMI leaves NMIs blocked. If another NMI is pending, the host's NMI handler
+/// takes it right here.
+///
+/// ## Safety
+/// Call this function in the host context only.
+pub(super) unsafe fn unblock_nmi()
+{
+	unsafe {
+		nvc_vt_unblock_nmi();
+	}
+}
+
 impl IpiVcpu for VtVcpu
 {
 	fn ipi_mailboxes(&self) -> &[IpiMailbox]
@@ -289,9 +302,13 @@ impl VtVcpu
 	{
 		let vcpu: &Self = unsafe { &*vcpu.cast() };
 		vcpu.host_nmi.store(true, Ordering::Release);
-		let mut proc_ctrl = VmxPrimaryProcessorControls::from_bits(vmread32(PRIMARY_PROCESSOR_BASED_VM_EXECUTION_CONTROLS).unwrap());
-		proc_ctrl.set_nmi_window_exiting(true);
-		vmwrite32(PRIMARY_PROCESSOR_BASED_VM_EXECUTION_CONTROLS, proc_ctrl.into_bits());
+		// The NMI might interrupt a world switch between a CVM guest and the subverted host, where no VMCS is current.
+		// In this case, the record is checked after the world switch.
+		if let VmxResult::Ok(v) = vmread32(PRIMARY_PROCESSOR_BASED_VM_EXECUTION_CONTROLS)
+		{
+			let proc_ctrl = VmxPrimaryProcessorControls::from_bits(v).with_nmi_window_exiting(true);
+			vmwrite32(PRIMARY_PROCESSOR_BASED_VM_EXECUTION_CONTROLS, proc_ctrl.into_bits());
+		}
 	}
 
 	/// ## `take_host_nmi` method
