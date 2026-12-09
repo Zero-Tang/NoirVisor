@@ -43,6 +43,7 @@ use r_efi::{
 extern crate alloc;
 
 pub mod ata_passthru;
+pub mod cfgmgr;
 #[allow(non_camel_case_types, non_snake_case)]
 pub mod pe;
 

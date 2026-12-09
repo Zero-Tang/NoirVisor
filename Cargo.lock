@@ -231,7 +231,6 @@ dependencies = [
  "efi-helpers",
  "r-efi",
  "static-collections",
- "utf16_lit",
 ]
 
 [[package]]

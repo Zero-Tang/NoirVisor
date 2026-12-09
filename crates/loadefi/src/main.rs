@@ -18,7 +18,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::{arch::x86_64::__cpuid, mem::MaybeUninit, ptr::null_mut, slice, sync::atomic::Ordering};
 
-use efi_helpers::{BS_TABLE, CStr16, EfiAllocator, IMAGE_INFO, clear_screen, handle_protocol, println};
+use efi_helpers::{BS_TABLE, CStr16, EfiAllocator, IMAGE_INFO, cfgmgr::ConfigurationList, clear_screen, handle_protocol, println};
 use r_efi::{
 	efi::{Boolean, Handle, LOADER_DATA, Status, SystemTable},
 	protocols::device_path::{self, End, Media, TYPE_END, TYPE_MEDIA},

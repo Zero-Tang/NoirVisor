@@ -23,15 +23,16 @@ use core::{
 	sync::atomic::{AtomicU32, Ordering},
 };
 
-use efi_helpers::{BS_TABLE, IMAGE_INFO, ST_TABLE, pe::*};
+use efi_helpers::{
+	BS_TABLE, IMAGE_INFO, ST_TABLE,
+	cfgmgr::{ConfigRecord, ConfigurationList},
+	pe::*,
+};
 use r_efi::efi::{
 	ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, EVENT_GROUP_EXIT_BOOT_SERVICES, EVT_NOTIFY_SIGNAL, Event, EventNotify, TPL_NOTIFY,
 };
 
-use crate::{
-	cfgmgr::{ConfigRecord, ConfigurationList},
-	println,
-};
+use crate::println;
 
 unsafe extern "C" {
 	fn noir_configure_qemu_debug_console(port: u16) -> u32;

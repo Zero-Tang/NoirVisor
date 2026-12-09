@@ -15,14 +15,12 @@
 
 use core::{ptr::null, slice};
 
-use efi_helpers::println;
+use efi_helpers::{cfgmgr::ConfigurationList, println};
 use r_efi::efi::{Handle, Status, SystemTable};
 
-use cfgmgr::ConfigurationList;
 use host::efi_init;
 use uefihvm::*;
 
-mod cfgmgr;
 pub mod host;
 mod uefihvm;
 
