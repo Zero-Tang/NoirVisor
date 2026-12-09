@@ -12,10 +12,11 @@
 
 use alloc::boxed::Box;
 use core::{
+	arch::x86_64::_rdtsc,
 	cell::LazyCell,
 	fmt,
 	ptr::null_mut,
-	sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+	sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 use bitfield_struct::bitfield;
@@ -75,6 +76,8 @@ struct InternalLogger
 {
 	pool: AtomicPtr<u8>,
 	limit: AtomicUsize,
+	/// Frequency of the Time-Stamp Counter in Hz. Zero if it is unknown, in which case logs are not timestamped.
+	tsc_frequency: AtomicU64,
 }
 
 impl InternalLogger
@@ -84,7 +87,37 @@ impl InternalLogger
 
 	const fn new() -> Self
 	{
-		Self { pool: AtomicPtr::new(null_mut()), limit: AtomicUsize::new(0) }
+		Self { pool: AtomicPtr::new(null_mut()), limit: AtomicUsize::new(0), tsc_frequency: AtomicU64::new(0) }
+	}
+}
+
+/// Timestamp of a log, in seconds since the processor was reset. It is formatted in the same way as Linux's `dmesg`.
+struct LogTimestamp
+{
+	seconds: u64,
+	microseconds: u64,
+}
+
+impl LogTimestamp
+{
+	/// Reads the Time-Stamp Counter and converts it to a timestamp. Returns `None` if the TSC frequency is unknown.
+	fn now(tsc_frequency: u64) -> Option<Self>
+	{
+		if tsc_frequency == 0
+		{
+			return None;
+		}
+		let tsc = unsafe { _rdtsc() };
+		// The remainder is less than the frequency, so multiplying it by a million won't overflow.
+		Some(Self { seconds: tsc / tsc_frequency, microseconds: (tsc % tsc_frequency) * 1_000_000 / tsc_frequency })
+	}
+}
+
+impl fmt::Display for LogTimestamp
+{
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+	{
+		write!(f, "[{:>6}.{:06}] ", self.seconds, self.microseconds)
 	}
 }
 
@@ -110,7 +143,11 @@ impl Log for InternalLogger
 		{
 			let _ = x.push(' ');
 		}
-		println!("\x1b[{color}m{x} |{level}|\x1b[39m {}", record.args());
+		match LogTimestamp::now(self.tsc_frequency.load(Ordering::Relaxed))
+		{
+			Some(ts) => println!("\x1b[{color}m{ts}{x} |{level}|\x1b[39m {}", record.args()),
+			None => println!("\x1b[{color}m{x} |{level}|\x1b[39m {}", record.args()),
+		}
 	}
 }
 
@@ -142,6 +179,15 @@ extern "C" fn nvc_logger_initialize(level: u32) -> bool
 		Err(e) => sysdprintln!("Failed to set logger! Reason: {e}"),
 	};
 	r.is_ok()
+}
+
+/// ## `nvc_logger_set_tsc_frequency` function
+/// Specifies the frequency of the Time-Stamp Counter in Hz, so that logs are timestamped. \
+/// Specify zero in order to remove timestamps from logs.
+#[unsafe(no_mangle)]
+extern "C" fn nvc_logger_set_tsc_frequency(frequency: u64)
+{
+	INTERNAL_LOGGER.tsc_frequency.store(frequency, Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]

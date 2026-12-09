@@ -10,7 +10,7 @@
  * or fitness for a particular purpose, etc.).
  */
 
-use efi_helpers::{EfiAllocator, println};
+use efi_helpers::{EfiAllocator, cfgmgr::ConfigurationList, println};
 use log::*;
 use r_efi::efi::{BOOT_SERVICES_DATA, Handle, SystemTable};
 
@@ -24,8 +24,14 @@ pub fn efi_init(image_handle: Handle, system_table: *mut SystemTable)
 		efi_helpers::init(image_handle, system_table);
 	}
 	// Logger
+	ConfigurationList::init();
+	let level = ConfigurationList::ref_global().query_log_level();
+	let filter = LevelFilter::iter().nth(level as usize).unwrap_or_else(|| {
+		println!("Logger level {level} is unknown! It must be between 0-5 (0 and 5 included)!");
+		LevelFilter::Trace
+	});
 	let _ = set_logger(&KERNEL_LOGGER);
-	set_max_level(LevelFilter::Trace);
+	set_max_level(filter);
 }
 
 struct EfiLogger;

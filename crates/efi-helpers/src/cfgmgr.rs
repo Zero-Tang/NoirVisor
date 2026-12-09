@@ -130,6 +130,28 @@ impl ConfigurationList
 		}
 	}
 
+	/// Queries the log filter level specified by the `LogLevel` configuration.
+	///
+	/// The level can be specified by either its name (case-insensitive) or its number.
+	/// The returned value is the level number, where 0 means off and 5 means trace.
+	pub fn query_log_level(&self) -> u32
+	{
+		match self.query("LogLevel")
+		{
+			Some(ConfigRecord::String(name)) => match LOG_LEVEL_NAMES.iter().position(|x| x.eq_ignore_ascii_case(name))
+			{
+				Some(i) => i as u32,
+				None =>
+				{
+					println!("Unknown log level \"{name}\"! Falling back to \"{}\"...", LOG_LEVEL_NAMES[DEFAULT_LOG_LEVEL as usize]);
+					DEFAULT_LOG_LEVEL
+				}
+			},
+			Some(record) => record.unwrap_integer(DEFAULT_LOG_LEVEL),
+			None => DEFAULT_LOG_LEVEL,
+		}
+	}
+
 	pub fn query<'a>(&self, name: &str) -> Option<ConfigRecord<'a>>
 	{
 		let addresses = unsafe { slice::from_raw_parts(self.record_offsets.as_ptr(), self.record_count as usize) };
@@ -140,6 +162,11 @@ impl ConfigurationList
 		}
 	}
 }
+
+/// Names of log filter levels. The index of each name is its level number.
+pub const LOG_LEVEL_NAMES: [&str; 6] = ["off", "error", "warn", "info", "debug", "trace"];
+/// The default log filter level (trace).
+pub const DEFAULT_LOG_LEVEL: u32 = 5;
 
 static mut CONFIGURATION_BUFFER: MaybeUninit<[u8; 512]> = MaybeUninit::uninit();
 

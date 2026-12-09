@@ -9,6 +9,7 @@ You may specify configurations to run NoirVisor.
 | EnableCvmTests | Boolean | Specifies if the NoirVisor Loader runs the CVM test cases. The tests may take a long time on emulators. The UEFI watchdog timer is disabled while the tests are running. This value is default to false. |
 | EnableIommu | Boolean | Specifies if IOMMU-based DMA protection. This feature is unstable. This value is default to false. |
 | HideFromIntelPT | Boolean | Specifies if NoirVisor will hide VMX-related events in Intel PT packets. This value is default to false. |
+| LogLevel | String or Integer | Specifies the filter level of NoirVisor's logger. Log messages less severe than this level are discarded. Supported values are `off`, `error`, `warn`, `info`, `debug` and `trace` (case-insensitive), or their respective numbers from 0 to 5. This value is default to `trace`. |
 | NestedVirtualization | Boolean | Specifies if Nested Virtualization is enabled. This feature is unsupported. This value is default to false. |
 | QemuDebugConPortNumber | Integer | Specifies the I/O port number of the ISA Debug Console. Commonly used values are 0xE9 and 0x402. |
 | ReservedLargePages | Integer | Specifies how many 2MiB large pages NoirVisor reserves for its internal allocator upon system subversion. This is not a cap: NoirVisor may allocate more memory than this during system subversion when needed. This value is default to 0. |
