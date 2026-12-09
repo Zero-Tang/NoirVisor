@@ -6,6 +6,7 @@ You may specify configurations to run NoirVisor.
 |---|---|---|
 | CpuidPresence | Boolean | After subverting the system, `cpuid.eax=1.ecx[bit31]` will be set and reveals NoirVisor's presence. This value is default to true. |
 | DebugPort | String | Specifies what debug medium will be used by NoirVisor. Supported values are `qemu_debugcon` and `serial`. |
+| EnableCvmTests | Boolean | Specifies if the NoirVisor Loader runs the CVM test cases. The tests may take a long time on emulators. The UEFI watchdog timer is disabled while the tests are running. This value is default to false. |
 | EnableIommu | Boolean | Specifies if IOMMU-based DMA protection. This feature is unstable. This value is default to false. |
 | HideFromIntelPT | Boolean | Specifies if NoirVisor will hide VMX-related events in Intel PT packets. This value is default to false. |
 | NestedVirtualization | Boolean | Specifies if Nested Virtualization is enabled. This feature is unsupported. This value is default to false. |

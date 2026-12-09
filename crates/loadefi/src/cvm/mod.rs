@@ -12,7 +12,7 @@
 
 use core::{arch::asm, cell::UnsafeCell, ptr::null_mut};
 
-use efi_helpers::println;
+use efi_helpers::{DEFAULT_WATCHDOG_TIMEOUT, println, set_watchdog_timer};
 use nvcvm::{
 	interface::{
 		CVM_EVENT_TYPE_EXTERNAL_INTERRUPT, CVM_MAPPING_ASID_DEFAULT, CVM_VCPU_OPTION_INTERCEPT_CPUID,
@@ -21,6 +21,8 @@ use nvcvm::{
 	},
 	status::Status,
 };
+
+mod mp;
 
 #[repr(C, align(4096))]
 struct Page(UnsafeCell<[u8; 0x1000]>);
@@ -354,7 +356,27 @@ impl CvmTester
 	}
 }
 
-pub fn test_cvm()
+/// Runs all CVM test cases.
+pub fn run_tests()
+{
+	// CVM tests may take a long time to finish (e.g.: on emulators like QEMU TCG).
+	// Disable the watchdog timer so that the firmware will not reset the system in the middle of the tests.
+	let st = set_watchdog_timer(0);
+	if st.is_error()
+	{
+		println!("Failed to disable the watchdog timer! Status=0x{:X}", st.as_usize());
+	}
+	test_cvm();
+	mp::test_cvm_mp();
+	// Re-arm the watchdog timer with the default timeout.
+	let st = set_watchdog_timer(DEFAULT_WATCHDOG_TIMEOUT);
+	if st.is_error()
+	{
+		println!("Failed to re-enable the watchdog timer! Status=0x{:X}", st.as_usize());
+	}
+}
+
+fn test_cvm()
 {
 	println!("Running CVM cases...");
 	let mut cap: CvmCapabilityFeatures = CvmCapabilityFeatures::default();

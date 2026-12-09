@@ -4,5 +4,6 @@
 	"CpuidPresence":true,
 	"NestedVirtualization":false,
 	"EnableIommu":true,
+	"EnableCvmTests":true,
 	"ReservedLargePages":8
 }

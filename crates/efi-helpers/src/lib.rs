@@ -444,6 +444,16 @@ pub fn clear_screen()
 	}
 }
 
+/// The default watchdog timeout (in seconds) armed by the Boot Manager before launching a boot option.
+pub const DEFAULT_WATCHDOG_TIMEOUT: usize = 300;
+
+/// Sets the watchdog timer with the specified timeout in seconds. Zero disables the watchdog timer.
+pub fn set_watchdog_timer(timeout: usize) -> Status
+{
+	let bs = unsafe { &*BS_TABLE.load(Ordering::Relaxed) };
+	unsafe { (bs.set_watchdog_timer)(timeout, 0, 0, null_mut()) }
+}
+
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn handle_protocol<T>(handle: Handle, mut guid: Guid) -> Result<*mut T, Status>
 {

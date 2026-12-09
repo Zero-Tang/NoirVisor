@@ -688,9 +688,19 @@ impl CvmHvOps for SvmHypervisor
 			}
 			handle = Some(vm_list_lk.len());
 		}
-		// Because we have previously reserved a spot, this push won't panic.
-		vm_list_lk.push(Some(Arc::new(RwLock::new(SvmCustomVm::new(2)?))));
-		Ok(CvmHandle(handle.unwrap() as u32))
+		let handle = handle.unwrap();
+		let vm = Some(Arc::new(RwLock::new(SvmCustomVm::new(2)?)));
+		if handle < vm_list_lk.len()
+		{
+			// Recycle the released handle.
+			vm_list_lk[handle] = vm;
+		}
+		else
+		{
+			// Because we have previously reserved a spot, this push won't panic.
+			vm_list_lk.push(vm);
+		}
+		Ok(CvmHandle(handle as u32))
 	}
 
 	fn delete_vm(&self, vm: CvmHandle) -> Result<(), Status>
