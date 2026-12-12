@@ -21,13 +21,13 @@ jobs:
           targets: x86_64-unknown-uefi
       - name: Install dependencies
         # Default QEMU from apt is version 10.2.1. This version does not properly emulate AMD-Vi.
-        # Install a pre-built QEMU 11.1.2 pakcage instead.
+        # Install a pre-built QEMU 11.2.0 pakcage instead.
         run: |
           sudo apt update
           sudo apt install -y clang lld llvm mtools nasm
-          wget https://github.com/qemu-pcileech/qemu/releases/download/v11.1.2-pcileech/qemu-pcileech_11.1.2_amd64.deb
-          sudo apt install -y ./qemu-pcileech_11.1.2_amd64.deb
-          rm ./qemu-pcileech_11.1.2_amd64.deb
+          wget https://github.com/qemu-pcileech/qemu/releases/download/v11.2.0-pcileech/qemu-pcileech_11.2.0_amd64.deb
+          sudo apt install -y ./qemu-pcileech_11.2.0_amd64.deb
+          rm ./qemu-pcileech_11.2.0_amd64.deb
       - name: Build for UEFI
         run: python3 make.py /target uefi /extra-arg cargo:--features /extra-arg cargo:uefirtdrv/skip_block,loadefi/skip_block
       - name: Run UEFI
@@ -55,9 +55,9 @@ jobs:
         run: |
           sudo apt update
           sudo apt install -y clang lld llvm mtools nasm
-          wget https://github.com/qemu-pcileech/qemu/releases/download/v11.1.2-pcileech/qemu-pcileech_11.1.2_amd64.deb
-          sudo apt install -y ./qemu-pcileech_11.1.2_amd64.deb
-          rm ./qemu-pcileech_11.1.2_amd64.deb
+          wget https://github.com/qemu-pcileech/qemu/releases/download/v11.2.0-pcileech/qemu-pcileech_11.2.0_amd64.deb
+          sudo apt install -y ./qemu-pcileech_11.2.0_amd64.deb
+          rm ./qemu-pcileech_11.2.0_amd64.deb
       - name: Build for UEFI
         run: python3 make.py /target uefi /extra-arg cargo:--features /extra-arg cargo:uefirtdrv/skip_block,loadefi/skip_block
       - name: Run UEFI
@@ -84,9 +84,9 @@ jobs:
         run: |
           sudo apt update
           sudo apt install -y clang lld llvm mtools nasm
-          wget https://github.com/qemu-pcileech/qemu/releases/download/v11.1.2-pcileech/qemu-pcileech_11.1.2_amd64.deb
-          sudo apt install -y ./qemu-pcileech_11.1.2_amd64.deb
-          rm ./qemu-pcileech_11.1.2_amd64.deb
+          wget https://github.com/qemu-pcileech/qemu/releases/download/v11.2.0-pcileech/qemu-pcileech_11.2.0_amd64.deb
+          sudo apt install -y ./qemu-pcileech_11.2.0_amd64.deb
+          rm ./qemu-pcileech_11.2.0_amd64.deb
       - name: Build for UEFI
         run: |
           python3 make.py /target uefi
@@ -100,4 +100,4 @@ jobs:
       - name: Run QEMU /w Ubuntu LTP
         run: |
           cd tests/
-          python3 run_ubuntu.py
+          python3 run_ubuntu.py -ltp-suite-timeout 3h
