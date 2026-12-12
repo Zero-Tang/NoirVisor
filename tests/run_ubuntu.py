@@ -117,6 +117,12 @@ def usage():
 	print("  -ltp-run <regex>     Run only the tests matching the regular expression. (Default: all tests)")
 	print("  -ltp-skip <regex>    Skip the tests matching the regular expression. Pass \"\" to skip nothing.")
 	print("                       (Default: \"{}\")".format(DEFAULT_LTP_SKIP))
+	print("  -ltp-suite-timeout <time>")
+	print("                       Time before kirk stops a whole suite. (Default: kirk's default, 1h)")
+	print("  -ltp-exec-timeout <time>")
+	print("                       Time before kirk stops a single test. (Default: kirk's default, 1h)")
+	print("                       kirk also scales LTP's own time limit of each test to 90% of this time.")
+	print("                       A time is a number with an optional unit: s, m, h or d. (e.g.: 90m)")
 	print("  -no-kernel-log-check Do not fail if the guest kernel logged warnings or got tainted.")
 	print("  -log-dir <path>      Directory to keep serial and debug-console logs. (Default: a temporary directory)")
 	print("  -quiet               Do not echo the serial console to stdout.")
@@ -278,6 +284,27 @@ def check_kernel(console,password):
 			problems.append("    ...")
 	return problems
 
+def print_debugcon_log(path):
+	"""Print NoirVisor's debug-console log. CI services (e.g.: GitHub Actions) don't keep the files the script writes."""
+	try:
+		with open(path,"r",encoding="utf-8",errors="replace") as f:
+			dcon=f.read()
+	except OSError as e:
+		print("[run_ubuntu] Failed to read the debug-console log: {}".format(e))
+		return
+	# GitHub Actions folds the lines between these commands, so that a long log does not bury the results.
+	github=os.environ.get("GITHUB_ACTIONS")=="true"
+	print("\n========== NoirVisor Debug-Console Log ==========")
+	if github:
+		print("::group::NoirVisor Debug-Console Log ({} lines)".format(dcon.count("\n")))
+	sys.stdout.write(dcon)
+	if dcon and not dcon.endswith("\n"):
+		sys.stdout.write("\n")
+	if github:
+		print("::endgroup::")
+	print("=================================================")
+	sys.stdout.flush()
+
 def check_results(output):
 	"""Check kirk's final summary. Return a list of problems, which is empty if all tests passed."""
 	# kirk exits with zero even if tests fail, so the counts in the summary must be checked.
@@ -315,6 +342,8 @@ if __name__=="__main__":
 	ltp_suites=DEFAULT_LTP_SUITES
 	ltp_run=None
 	ltp_skip=DEFAULT_LTP_SKIP
+	ltp_suite_timeout=None
+	ltp_exec_timeout=None
 	log_dir=None
 	echo=True
 	kernel_log_check=True
@@ -365,6 +394,12 @@ if __name__=="__main__":
 		elif arg=="-ltp-skip":
 			i+=1
 			ltp_skip=sys.argv[i]
+		elif arg=="-ltp-suite-timeout":
+			i+=1
+			ltp_suite_timeout=sys.argv[i]
+		elif arg=="-ltp-exec-timeout":
+			i+=1
+			ltp_exec_timeout=sys.argv[i]
 		elif arg=="-log-dir":
 			i+=1
 			log_dir=sys.argv[i]
@@ -388,7 +423,18 @@ if __name__=="__main__":
 			except re.error as e:
 				print("Invalid regular expression \"{}\": {}".format(pattern,e))
 				exit(1)
+	# kirk accepts a number of seconds, optionally followed by a unit.
+	for name,value in [("-ltp-suite-timeout",ltp_suite_timeout),("-ltp-exec-timeout",ltp_exec_timeout)]:
+		if value is not None and not re.fullmatch(r"[0-9]+[smhd]?",value):
+			print("Invalid time \"{}\" for {}! Specify a number with an optional unit: s, m, h or d.".format(value,name))
+			exit(1)
+	# kirk derives LTP_TIMEOUT_MUL from the execution timeout, so that LTP's own time limit of a test is 90% of it.
+	# Therefore, LTP_TIMEOUT_MUL is not exposed: specifying it would replace the derived value.
 	ltp_command="sudo ./kirk -f {}".format(" ".join(shlex.quote(s) for s in ltp_suites.split()))
+	if ltp_suite_timeout is not None:
+		ltp_command+=" -T {}".format(ltp_suite_timeout)
+	if ltp_exec_timeout is not None:
+		ltp_command+=" -t {}".format(ltp_exec_timeout)
 	if ltp_run:
 		ltp_command+=" -p {}".format(shlex.quote(ltp_run))
 	if ltp_skip:
@@ -536,6 +582,7 @@ if __name__=="__main__":
 		serial_log.close()
 		if log_dir!=temp_dir:
 			shutil.rmtree(temp_dir,ignore_errors=True)
+	print_debugcon_log(debugcon_log_path)
 	if summary is not None:
 		print("\n========== LTP Summary ==========")
 		print(summary)

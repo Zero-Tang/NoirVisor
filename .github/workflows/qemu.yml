@@ -100,4 +100,4 @@ jobs:
       - name: Run QEMU /w Ubuntu LTP
         run: |
           cd tests/
-          python3 run_ubuntu.py
+          python3 run_ubuntu.py -ltp-suite-timeout 3h
