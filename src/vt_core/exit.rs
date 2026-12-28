@@ -472,18 +472,16 @@ impl VtVcpu
 			// Intel VT-x doesn't provide the instruction bytes. Fetch the instruction via software.
 			let mut instruction = Instruction::new(self.fetch_instruction());
 			instruction.decode(self.get_current_bitness());
-			// The guest-physical address is exact only if the access is due to a linear address.
 			// In nested virtualization, the outer hypervisor (e.g.: Linux KVM) may emulate the instruction by itself and
-			// report the EPT violation without the guest-linear address and with the page-aligned guest-physical address.
-			// In this case, take the offset into the page from the effective address of the instruction.
+			// report the EPT violation with the page-aligned guest-physical address.
+			// Whether the guest-linear address is reported as valid can't tell this apart: on VMware ESXi, KVM may report
+			// a valid guest-linear address along with the page-aligned guest-physical address.
+			// Hence, if the address is page-aligned, take the offset into the page from the effective address of the instruction.
 			// Paging translates in units of pages, so the offset is the same in both linear and physical addresses.
+			let offset_mask = PAGE_4KB_SIZE as u64 - 1;
 			let gpa = match instruction.decode_mmio_operand()
 			{
-				Some(op) if !qual.linear_address_valid() =>
-				{
-					let ea = op.calc_addr(self, instruction.len());
-					(gpa & !(PAGE_4KB_SIZE as u64 - 1)) | (ea & (PAGE_4KB_SIZE as u64 - 1))
-				}
+				Some(op) if gpa & offset_mask == 0 => gpa | (op.calc_addr(self, instruction.len()) & offset_mask),
 				_ => gpa,
 			};
 			if qual.is_write()
