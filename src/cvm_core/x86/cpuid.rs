@@ -92,7 +92,6 @@ impl StaticCpuidData
 			proc_cap_param: ProcessorCapabilityParameters::cpuid(),
 			proc_topo_info: ProcessorTopologyInformation::cpuid(),
 		};
-		log::trace!("Before Mask CPUID: {r:X?}");
 		// Retain known features.
 		r.std_vendor.max_leaf = CPUID_STD_PROCESSOR_EXTENDED_STATE_ENUMERATION;
 		let supported = StandardProcessorFeatureIdentifiers::new()
@@ -270,7 +269,6 @@ impl StaticCpuidData
 		{
 			r.proc_topo_info = ProcessorTopologyInformation::default();
 		}
-		log::trace!("After Mask CPUID: {r:X?}");
 		r
 	}
 }
