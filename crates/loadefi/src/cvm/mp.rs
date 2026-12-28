@@ -14,6 +14,7 @@
  */
 
 use core::{
+	arch::asm,
 	ffi::c_void,
 	ptr::null_mut,
 	sync::atomic::{AtomicU32, Ordering},
@@ -208,11 +209,50 @@ impl VcpuDriver
 	}
 }
 
+/// Holds all maskable interrupts pending in the Local APIC of the current processor by raising the TPR.
+/// The TPR is restored on drop.
+///
+/// The firmware runs the APs with interrupts disabled (i.e.: `rflags.if` is cleared), but an interrupt may be pending
+/// there: The firmware synchronizes the timer of the BSP to the AP on every dispatch, and the timer may fire before the
+/// firmware masks it. Physical interrupts intercept the vCPU regardless of the `rflags.if` of the user hypervisor.
+/// Since the AP never takes the interrupt, the vCPU would end up with endless scheduler exits without any progress.
+struct InterruptHolder
+{
+	old_tpr: u64,
+}
+
+impl InterruptHolder
+{
+	/// The highest priority class. No maskable interrupts have a priority higher than this.
+	const HIGHEST_PRIORITY: u64 = 0xF;
+
+	fn new() -> Self
+	{
+		let old_tpr: u64;
+		unsafe {
+			asm!("mov {}, cr8", out(reg) old_tpr, options(nomem, nostack, preserves_flags));
+			asm!("mov cr8, {}", in(reg) Self::HIGHEST_PRIORITY, options(nostack, preserves_flags));
+		}
+		Self { old_tpr }
+	}
+}
+
+impl Drop for InterruptHolder
+{
+	fn drop(&mut self)
+	{
+		unsafe {
+			asm!("mov cr8, {}", in(reg) self.old_tpr, options(nostack, preserves_flags));
+		}
+	}
+}
+
 /// A job dispatched to a processor.
 type Job<'a> = &'a mut dyn FnMut();
 
 unsafe extern "efiapi" fn ap_entry(arg: *mut c_void)
 {
+	let _holder = InterruptHolder::new();
 	let job: &mut Job = unsafe { &mut *arg.cast() };
 	job();
 }
@@ -234,6 +274,7 @@ impl<'a> RunJob<'a>
 
 unsafe extern "efiapi" fn run_job_entry(arg: *mut c_void)
 {
+	let _holder = InterruptHolder::new();
 	let job: &mut RunJob = unsafe { &mut *arg.cast() };
 	job.result = job.driver.next_io();
 }
