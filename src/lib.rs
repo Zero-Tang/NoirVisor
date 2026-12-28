@@ -286,6 +286,7 @@ mod panicking
 			// Store the panic log in global variable.
 			PANIC_MESSAGE = format_static!(1024, "NoirVisor {}", panic).unwrap();
 		}
+		crate::xpf_core::debug::dbg_enter_panic();
 		error!("\x1b[91mNoirVisor {} \x1b[39m", panic);
 		loop
 		{}
