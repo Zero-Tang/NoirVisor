@@ -11,17 +11,39 @@ permissions:
   contents: read
 
 jobs:
-  tcg-svm-single_core:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 36
+  qemu:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # TCG can be running on GitHub's hosted CI.
+          - name: tcg-svm
+            runner: ubuntu-26.04
+            accelerator: ''
+            timeout: 36
+          # GitHub randomly dispatches x86 runners.
+          # So use self-hosted runners in order to specify Intel/AMD.
+          - name: kvm-svm
+            runner: [self-hosted, amd]
+            accelerator: kvm
+            timeout: 18
+          - name: kvm-vt
+            runner: [self-hosted, intel]
+            accelerator: kvm
+            timeout: 18
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+        if: matrix.accelerator == ''
         with:
           targets: x86_64-unknown-uefi
       - name: Install dependencies
+        if: matrix.accelerator == ''
         # Default QEMU from apt is version 10.2.1. This version does not properly emulate AMD-Vi.
-        # Install a pre-built QEMU 11.2.0 pakcage instead.
+        # Install a pre-built QEMU 11.2.0 package instead.
         run: |
           sudo apt update
           sudo apt install -y clang lld llvm mtools nasm qemu-utils
@@ -33,45 +55,19 @@ jobs:
       - name: Run UEFI
         run: |
           cd tests/
-          python3 run_qemu.py -auto-check
-      - name: Run UEFI /w Intel VT-d
-        run: |
-          cd tests/
-          python3 run_qemu.py -auto-check -iommu intel
-      - name: Run UEFI /w AMD-Vi
-        run: |
-          cd tests/
-          python3 run_qemu.py -auto-check -iommu amd
-
-  tcg-svm-quad_core:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 36
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          targets: x86_64-unknown-uefi
-      - name: Install dependencies
-        run: |
-          sudo apt update
-          sudo apt install -y clang lld llvm mtools nasm
-          wget https://github.com/qemu-pcileech/qemu/releases/download/v11.2.0-pcileech/qemu-pcileech_11.2.0_amd64.deb
-          sudo apt install -y ./qemu-pcileech_11.2.0_amd64.deb
-          rm ./qemu-pcileech_11.2.0_amd64.deb
-      - name: Build for UEFI
-        run: python3 make.py /target uefi /extra-arg cargo:--features /extra-arg cargo:uefirtdrv/skip_block,loadefi/skip_block
-      - name: Run UEFI
-        run: |
-          cd tests/
-          python3 run_qemu.py -auto-check -smp 4
-      - name: Run UEFI /w Intel VT-d
-        run: |
-          cd tests/
-          python3 run_qemu.py -auto-check -iommu intel -smp 4
-      - name: Run UEFI /w AMD-Vi
-        run: |
-          cd tests/
-          python3 run_qemu.py -auto-check -iommu amd -smp 4
+          for smp in 1 4; do
+            for iommu in none intel amd; do
+              args=(-auto-check)
+              if [ -n "${{ matrix.accelerator }}" ]; then
+                args+=(-accel "${{ matrix.accelerator }}")
+              fi
+              if [ "$iommu" != "none" ]; then
+                args+=(-iommu "$iommu")
+              fi
+              args+=(-smp "$smp")
+              python3 run_qemu.py "${args[@]}"
+            done
+          done
 
   tcg-svm-single-core-ltp:
     runs-on: ubuntu-26.04
@@ -89,7 +85,7 @@ jobs:
           rm ./qemu-pcileech_11.2.0_amd64.deb
       - name: Build for UEFI
         run: |
-          python3 make.py /target uefi
+          python3 make.py /target uefi /opt:yes
           cargo clean
       - name: Download Ubuntu-26.04 Image
         run: |
@@ -100,4 +96,32 @@ jobs:
       - name: Run QEMU /w Ubuntu LTP
         run: |
           cd tests/
-          python3 run_ubuntu.py -ltp-suite-timeout 3h
+          python3 run_ubuntu.py -ltp-suite-timeout 3h -release
+
+  kvm-svm-ltp:
+    runs-on: [self-hosted, amd]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build for UEFI
+        run: |
+          python3 make.py /target uefi /opt:yes
+          cargo clean
+      - name: Run QEMU /w Ubuntu LTP
+        run: |
+          cd tests/
+          test_dir="${TEST_DIR//\"/}"
+          test_dir="${test_dir%/}/ubuntu-ltp"
+          python3 run_ubuntu.py -accel kvm -ovmf-dir "$test_dir" -disk "$test_dir/compressed-disk.qcow2" -ltp-suite-timeout 3h -release
+
+  kvm-vt-ltp:
+    runs-on: [self-hosted, intel]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build for UEFI
+        run: |
+          python3 make.py /target uefi /opt:yes
+          cargo clean
+      - name: Run QEMU /w Ubuntu LTP
+        run: |
+          cd tests/
+          python3 run_ubuntu.py -accel kvm -ovmf-dir /var/lib/ci-tester/Ubuntu-LTP/ -disk /var/lib/ci-tester/Ubuntu-LTP/compressed-disk.qcow2 -ltp-suite-timeout 3h -release
