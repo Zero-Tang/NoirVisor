@@ -400,6 +400,34 @@ impl CachedExitContext
 		vmwrite32(PRIMARY_PROCESSOR_BASED_VM_EXECUTION_CONTROLS, proc_ctrl.into_bits());
 	}
 
+	/// ## `advance_rip` method
+	/// This method advances `rip` of the guest in the current VMCS with a specified instruction length.
+	///
+	/// This method **will not modify** the `rip` in the `CachedExitContext`.
+	pub fn advance_rip(&mut self, length: u32)
+	{
+		let rflags = self.rflags();
+		let mut rip = self.rip + length as u64;
+		if rflags.tf()
+		{
+			// Single-Stepping is enabled! Injecting #DB exception...
+			let mut new_dr6 = Dr6::from_bits(vmreadptr(GUEST_PENDING_DEBUG_EXCEPTIONS).unwrap() as u64);
+			new_dr6.set_bs(true);
+			vmwriteptr(GUEST_PENDING_DEBUG_EXCEPTIONS, new_dr6.into_bits() as usize);
+		}
+		// Remove any interrupt shadow.
+		let interruptibility = self.get_interruptibility_mut();
+		interruptibility.set_blocking_by_sti(false);
+		interruptibility.set_blocking_by_mov_ss(false);
+		let cs_ar = self.cs_ar();
+		if !cs_ar.long_mode()
+		{
+			// The rip might overflow if the guest is not in long mode.
+			rip &= u32::MAX as u64;
+		}
+		vmwrite64(GUEST_RIP, rip);
+	}
+
 	build_clean_method!(cs_ar, GUEST_CS_ACCESS_RIGHTS, SegmentAccessRights, 32);
 	build_clean_method!(rflags, GUEST_RFLAGS, Rflags, 64);
 	build_clean_method!(exit_instruction_length, VMEXIT_INSTRUCTION_LENGTH, u32, 32);
@@ -417,26 +445,7 @@ impl VtVcpu
 	#[inline(always)]
 	pub fn advance_rip_manually(&mut self, length: u32)
 	{
-		let rflags = self.cached_ctxt.rflags();
-		let mut rip = self.cached_ctxt.rip + length as u64;
-		if rflags.tf()
-		{
-			// Single-Stepping is enabled! Injecting #DB exception...
-			let mut new_dr6 = Dr6::from_bits(vmreadptr(GUEST_PENDING_DEBUG_EXCEPTIONS).unwrap() as u64);
-			new_dr6.set_bs(true);
-			vmwriteptr(GUEST_PENDING_DEBUG_EXCEPTIONS, new_dr6.into_bits() as usize);
-		}
-		// Remove any interrupt shadow.
-		let interruptibility = self.cached_ctxt.get_interruptibility_mut();
-		interruptibility.set_blocking_by_sti(false);
-		interruptibility.set_blocking_by_mov_ss(false);
-		let cs_ar = self.cached_ctxt.cs_ar();
-		if !cs_ar.long_mode()
-		{
-			// The rip might overflow if the guest is not in long mode.
-			rip &= u32::MAX as u64;
-		}
-		vmwrite64(GUEST_RIP, rip);
+		self.cached_ctxt.advance_rip(length);
 	}
 
 	/// ## `advance_rip` method

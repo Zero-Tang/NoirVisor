@@ -43,6 +43,7 @@ use r_efi::{
 extern crate alloc;
 
 pub mod ata_passthru;
+pub mod cfgmgr;
 #[allow(non_camel_case_types, non_snake_case)]
 pub mod pe;
 
@@ -441,6 +442,16 @@ pub fn clear_screen()
 		let stdout = &mut *STDOUT_PROTOCOL.load(Ordering::Relaxed);
 		(stdout.clear_screen)(stdout);
 	}
+}
+
+/// The default watchdog timeout (in seconds) armed by the Boot Manager before launching a boot option.
+pub const DEFAULT_WATCHDOG_TIMEOUT: usize = 300;
+
+/// Sets the watchdog timer with the specified timeout in seconds. Zero disables the watchdog timer.
+pub fn set_watchdog_timer(timeout: usize) -> Status
+{
+	let bs = unsafe { &*BS_TABLE.load(Ordering::Relaxed) };
+	unsafe { (bs.set_watchdog_timer)(timeout, 0, 0, null_mut()) }
 }
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]

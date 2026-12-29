@@ -12,23 +12,25 @@
 
 use alloc::boxed::Box;
 use core::{
-	cell::LazyCell,
+	arch::x86_64::_rdtsc,
 	fmt,
 	ptr::null_mut,
-	sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+	sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 use bitfield_struct::bitfield;
 use log::*;
 use nvcvm::status::Status;
-use spin::{Mutex, MutexGuard, Spin};
+use spin::LazyLock;
 use static_collections::{format_static, string::StaticString};
 
 use crate::{println, sysdprintln};
+use lock::DebuggerLock;
 use qemu_debugcon::*;
 use serial::*;
 use unknown::*;
 
+mod lock;
 mod qemu_debugcon;
 #[allow(dead_code)]
 mod serial;
@@ -75,6 +77,8 @@ struct InternalLogger
 {
 	pool: AtomicPtr<u8>,
 	limit: AtomicUsize,
+	/// Frequency of the Time-Stamp Counter in Hz. Zero if it is unknown, in which case logs are not timestamped.
+	tsc_frequency: AtomicU64,
 }
 
 impl InternalLogger
@@ -84,7 +88,37 @@ impl InternalLogger
 
 	const fn new() -> Self
 	{
-		Self { pool: AtomicPtr::new(null_mut()), limit: AtomicUsize::new(0) }
+		Self { pool: AtomicPtr::new(null_mut()), limit: AtomicUsize::new(0), tsc_frequency: AtomicU64::new(0) }
+	}
+}
+
+/// Timestamp of a log, in seconds since the processor was reset. It is formatted in the same way as Linux's `dmesg`.
+struct LogTimestamp
+{
+	seconds: u64,
+	microseconds: u64,
+}
+
+impl LogTimestamp
+{
+	/// Reads the Time-Stamp Counter and converts it to a timestamp. Returns `None` if the TSC frequency is unknown.
+	fn now(tsc_frequency: u64) -> Option<Self>
+	{
+		if tsc_frequency == 0
+		{
+			return None;
+		}
+		let tsc = unsafe { _rdtsc() };
+		// The remainder is less than the frequency, so multiplying it by a million won't overflow.
+		Some(Self { seconds: tsc / tsc_frequency, microseconds: (tsc % tsc_frequency) * 1_000_000 / tsc_frequency })
+	}
+}
+
+impl fmt::Display for LogTimestamp
+{
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+	{
+		write!(f, "[{:>6}.{:06}] ", self.seconds, self.microseconds)
 	}
 }
 
@@ -110,7 +144,11 @@ impl Log for InternalLogger
 		{
 			let _ = x.push(' ');
 		}
-		println!("\x1b[{color}m{x} |{level}|\x1b[39m {}", record.args());
+		match LogTimestamp::now(self.tsc_frequency.load(Ordering::Relaxed))
+		{
+			Some(ts) => println!("\x1b[{color}m{ts}{x} |{level}|\x1b[39m {}", record.args()),
+			None => println!("\x1b[{color}m{x} |{level}|\x1b[39m {}", record.args()),
+		}
 	}
 }
 
@@ -144,6 +182,15 @@ extern "C" fn nvc_logger_initialize(level: u32) -> bool
 	r.is_ok()
 }
 
+/// ## `nvc_logger_set_tsc_frequency` function
+/// Specifies the frequency of the Time-Stamp Counter in Hz, so that logs are timestamped. \
+/// Specify zero in order to remove timestamps from logs.
+#[unsafe(no_mangle)]
+extern "C" fn nvc_logger_set_tsc_frequency(frequency: u64)
+{
+	INTERNAL_LOGGER.tsc_frequency.store(frequency, Ordering::Relaxed);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn nvc_logger_set_pool(pool_base: *mut u8, pool_limit: usize)
 {
@@ -151,7 +198,7 @@ extern "C" fn nvc_logger_set_pool(pool_base: *mut u8, pool_limit: usize)
 	INTERNAL_LOGGER.limit.store(pool_limit, Ordering::Relaxed);
 }
 
-pub trait DebuggerBackend: Send
+pub trait DebuggerBackend: Send + Sync
 {
 	/// # Safety
 	/// The `buffer` argument is a raw pointer.
@@ -161,7 +208,9 @@ pub trait DebuggerBackend: Send
 	unsafe fn write(&self, buffer: *const u8, length: usize) -> bool;
 }
 
-static DEBUGGER: Mutex<LazyCell<Box<dyn DebuggerBackend>>> = Mutex::new(LazyCell::new(|| match unsafe { DEBUGGER_CONFIG }
+static DEBUGGER_LOCK: DebuggerLock = DebuggerLock::new();
+/// Lock the `DEBUGGER_LOCK` before accessing the debugger.
+static DEBUGGER: LazyLock<Box<dyn DebuggerBackend>> = LazyLock::new(|| match unsafe { DEBUGGER_CONFIG }
 {
 	DebuggerConfig::QemuDebugCon(port) => Box::new(QemuDebugConDebugger::new(port)),
 	DebuggerConfig::Serial(port, baud_rate) => match SerialPort::new(port, baud_rate)
@@ -174,43 +223,19 @@ static DEBUGGER: Mutex<LazyCell<Box<dyn DebuggerBackend>>> = Mutex::new(LazyCell
 		}
 	},
 	DebuggerConfig::Unknown => Box::new(UnknownDebugger),
-}));
-
-// Avoid copying the formatted string. Directly pass-thru to the debugger output.
-struct FormattedDebugOutput(MutexGuard<'static, LazyCell<Box<dyn DebuggerBackend>>, Spin>);
-
-impl fmt::Write for FormattedDebugOutput
-{
-	fn write_str(&mut self, s: &str) -> fmt::Result
-	{
-		let r = unsafe { self.0.write(s.as_ptr(), s.len()) };
-		if r { Ok(()) } else { Err(fmt::Error) }
-	}
-}
+});
 
 pub fn dbg_print(args: fmt::Arguments)
 {
-	let mut w = FormattedDebugOutput(DEBUGGER.lock());
-	unsafe {
-		// Interrupts may cause mutex recursion, so disable interrupts.
-		// However, NMIs might still cause recursion and cause deadlocks.
-		use core::arch::asm;
-		let old_rflags: usize;
-		asm!
-		(
-			"pushfq",
-			"pop {flags}",
-			"cli",
-			flags=out(reg) old_rflags
-		);
-		let _ = fmt::write(&mut w, args);
-		asm!
-		(
-			"push {flags}",
-			"popfq",
-			flags=in(reg) old_rflags
-		);
-	}
+	let mut w = DEBUGGER_LOCK.lock(&**DEBUGGER);
+	let _ = fmt::write(&mut w, args);
+}
+
+/// ## `dbg_enter_panic` function
+/// Call this function before printing the panic message, or it might be deferred forever.
+pub fn dbg_enter_panic()
+{
+	DEBUGGER_LOCK.enter_panic(&**DEBUGGER);
 }
 
 pub fn system_print(args: fmt::Arguments)
@@ -230,7 +255,7 @@ pub fn system_print(args: fmt::Arguments)
 #[unsafe(no_mangle)]
 unsafe extern "C" fn noir_debug_output(buffer: *const u8, length: usize)
 {
-	let d = DEBUGGER.lock();
+	let mut d = DEBUGGER_LOCK.lock(&**DEBUGGER);
 	unsafe {
 		d.write(buffer, length);
 	}
@@ -241,7 +266,7 @@ unsafe extern "C" fn noir_debug_output(buffer: *const u8, length: usize)
 #[unsafe(no_mangle)]
 unsafe extern "C" fn noir_debug_input(buffer: *mut u8, length: usize)
 {
-	let d = DEBUGGER.lock();
+	let mut d = DEBUGGER_LOCK.lock(&**DEBUGGER);
 	unsafe {
 		d.read(buffer, length);
 	}

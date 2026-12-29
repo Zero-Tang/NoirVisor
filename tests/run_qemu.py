@@ -3,6 +3,12 @@ import socket
 import subprocess
 import sys
 import threading
+import time
+
+def find_free_port():
+	with socket.socket() as s:
+		s.bind(("127.0.0.1",0))
+		return s.getsockname()[1]
 
 if __name__=="__main__":
 	# OVMF must be present.
@@ -68,10 +74,10 @@ if __name__=="__main__":
 			print("Unknown argument: {}!".format(sys.argv[i]))
 		i+=1
 	if auto_check:
-		PORT=12345
+		PORT=find_free_port()
 		# If auto-check is enabled, several arguments are fixed.
 		nographic=True
-		debugcon_chardev="socket,port={},host=127.0.0.1,server=on".format(PORT)
+		debugcon_chardev="socket,port={},host=127.0.0.1,server=on,wait=on".format(PORT)
 	if iommu=="intel":
 		iommu_arg="intel-iommu,aw-bits=48"
 	elif iommu=="amd":
@@ -154,9 +160,9 @@ if __name__=="__main__":
 								if not data:
 									break
 								debugcon_output.append(data)
-						return
-					except (ConnectionRefusedError, TimeoutError):
-						continue
+					except (ConnectionRefusedError, TimeoutError, OSError):
+						pass
+					time.sleep(0.01)
 			qemu_process=subprocess.Popen(cmd_list,stdout=subprocess.PIPE)
 			debugcon_thread=threading.Thread(target=receive_debugcon)
 			debugcon_thread.start()

@@ -13,7 +13,7 @@
 use core::hint::cold_path;
 
 use log::{error, trace};
-use nvcvm::interface::{CvmMemoryAccessFlags, InterceptCode};
+use nvcvm::interface::{CvmMemoryAccessFlags, ExceptionExitContext, InterceptCode};
 
 use crate::{
 	cvm_core::x86::{
@@ -22,7 +22,7 @@ use crate::{
 	},
 	disasm::emulator::EmulatorOps,
 	svm_core::{
-		SvmVcpu, VmcbOps,
+		SvmHypervisor, SvmVcpu, VmcbOps,
 		custom::SvmCustomVcpu,
 		exit::*,
 		npt::NptFaultCode,
@@ -31,8 +31,8 @@ use crate::{
 	xpf_core::{
 		asm::misc::wbinvd,
 		x86::{
-			crdr::Cr4,
-			interrupts::{EventType, GENERAL_PROTECTION_FAULT, INVALID_OPCODE_FAULT},
+			crdr::{Cr4, Xcr0},
+			interrupts::*,
 		},
 	},
 };
@@ -118,10 +118,111 @@ impl SvmCustomVcpu
 
 	fn handle_physintr(&mut self, host_vcpu: &mut SvmVcpu)
 	{
-		unsafe {
-			(*self.vpcb).intercept_code = InterceptCode::SCHEDULER_EXIT;
-		}
+		// If the user hypervisor requested a rescission meanwhile, report it as a rescission.
+		let code = if self.take_rescission() { InterceptCode::RESCISSION } else { InterceptCode::SCHEDULER_EXIT };
+		self.vpcb_mut().intercept_code = code;
 		host_vcpu.switch_world_to_host(self);
+	}
+
+	fn handle_vintr(&mut self, host_vcpu: &mut SvmVcpu)
+	{
+		// The vCPU is able to accept maskable interrupts now.
+		self.disarm_interrupt_window();
+		let vpcb = self.vpcb_mut();
+		if let Some((event, payload)) = self.pending_event
+		{
+			if self.read_exit_int_info().valid()
+			{
+				// Another event will be re-injected. Wait for the next window.
+				self.arm_interrupt_window();
+			}
+			else
+			{
+				// Deliver the pending interrupt without bothering the user hypervisor.
+				self.inject_requested_event(event, payload);
+				self.pending_event = None;
+				if vpcb.request_interrupt_window
+				{
+					self.arm_interrupt_window();
+				}
+			}
+		}
+		else if vpcb.request_interrupt_window
+		{
+			// The user hypervisor requested the interrupt window. The request is consumed.
+			vpcb.request_interrupt_window = false;
+			vpcb.intercept_code = InterceptCode::INTERRUPT_WINDOW;
+			vpcb.exit_context.next_rip = self.read_rip();
+			host_vcpu.switch_world_to_host(self);
+		}
+	}
+
+	/// Reports the intercepted exception to the user hypervisor.
+	fn report_exception(&mut self, host_vcpu: &mut SvmVcpu, error_code: Option<u32>, payload: u64)
+	{
+		let vector = (self.read_exit_code() - INTERCEPTED_EXCEPTIONS) as u8;
+		if self.user_exception_bitmap & (1 << vector) == 0
+		{
+			// The user hypervisor did not request this exception. It should not be intercepted at all.
+			cold_path();
+			self.handle_unknown(host_vcpu);
+			return;
+		}
+		let vpcb = self.vpcb_mut();
+		vpcb.intercept_code = InterceptCode::EXCEPTION;
+		vpcb.exit_context.next_rip = 0;
+		vpcb.exit_context.context.exception =
+			ExceptionExitContext::new(vector, error_code.is_some(), error_code.unwrap_or(0), payload);
+		host_vcpu.switch_world_to_host(self);
+	}
+
+	/// Handles intercepted exceptions that do not push an error code.
+	fn handle_exception_no_error_code(&mut self, host_vcpu: &mut SvmVcpu)
+	{
+		// The #DB exception does not update the DR6 of the guest. Pass it in the payload.
+		let payload = if self.read_exit_code() == INTERCEPTED_DB_EXCEPTION { self.read_dr6().into_bits() } else { 0 };
+		self.report_exception(host_vcpu, None, payload);
+	}
+
+	/// Handles intercepted exceptions that push an error code.
+	fn handle_exception_error_code(&mut self, host_vcpu: &mut SvmVcpu)
+	{
+		let error_code = self.read_exit_info1() as u32;
+		// The #PF exception does not update the CR2 of the guest. Pass it in the payload.
+		let payload = if self.read_exit_code() == INTERCEPTED_PF_EXCEPTION { self.read_exit_info2() } else { 0 };
+		self.report_exception(host_vcpu, Some(error_code), payload);
+	}
+
+	/// Handles the #SX exception. The INIT signal sent to this processor is redirected as #SX.
+	fn handle_sx(&mut self, host_vcpu: &mut SvmVcpu)
+	{
+		let err_code = self.read_exit_info1() as u32;
+		if err_code != 1
+		{
+			cold_path();
+			error!("#SX error code is not 1! (actual: 0x{err_code:X})");
+			self.handle_unknown(host_vcpu);
+			return;
+		}
+		// The INIT signal belongs to the physical processor (i.e.: the subverted host), not to the CVM guest.
+		// Post the INIT signal and return to the host. It is emulated at the end of this VM-Exit.
+		let hv: &SvmHypervisor = unsafe { &*host_vcpu.hypervisor.cast() };
+		if let Some(mb) = hv.ipi_mailboxes.get(host_vcpu.vcpu_id as usize)
+		{
+			mb.post_init();
+		}
+		self.vpcb_mut().intercept_code = InterceptCode::SCHEDULER_EXIT;
+		host_vcpu.switch_world_to_host(self);
+	}
+
+	/// Handles the #MC exception. The machine check belongs to the physical processor.
+	fn handle_mc(&mut self, host_vcpu: &mut SvmVcpu)
+	{
+		error!("Machine-Check occurred while running the CVM Guest!");
+		// Return to the host and let the machine-check handler of the host process the machine check.
+		self.vpcb_mut().intercept_code = InterceptCode::SCHEDULER_EXIT;
+		host_vcpu.switch_world_to_host(self);
+		host_vcpu.inject_event(MACHINE_CHECK_ABORT, EventType::HardwareException, None, true);
 	}
 
 	fn handle_nmi(&mut self, host_vcpu: &mut SvmVcpu)
@@ -140,8 +241,17 @@ impl SvmCustomVcpu
 		host_vcpu.switch_world_to_host(self);
 	}
 
-	fn handle_cpuid(&mut self, _host_vcpu: &mut SvmVcpu)
+	fn handle_cpuid(&mut self, host_vcpu: &mut SvmVcpu)
 	{
+		if self.intercept_cpuid
+		{
+			// The user hypervisor wants to handle the cpuid instruction.
+			let vpcb = self.vpcb_mut();
+			vpcb.intercept_code = InterceptCode::CPUID_INSTRUCTION;
+			vpcb.exit_context.next_rip = self.read_next_rip();
+			host_vcpu.switch_world_to_host(self);
+			return;
+		}
 		// Dispatch it to the shared cpuid handler.
 		let handler_fn = dispatch_cpuid_handler(self.read_rax() as u32);
 		handler_fn(self);
@@ -188,16 +298,18 @@ impl SvmCustomVcpu
 	fn handle_msr(&mut self, _host_vcpu: &mut SvmVcpu)
 	{
 		// Dispatch it to the shared MSR handler.
-		let index = self.state.gpr.rcx as u32;
+		let gpr = self.gpr();
+		let index = gpr.rcx as u32;
 		let write = self.read_exit_info1() != 0;
-		let mut value = (self.state.gpr.rax & u32::MAX as u64) | (self.state.gpr.rdx << 32);
+		let mut value = (gpr.rax & u32::MAX as u64) | (gpr.rdx << 32);
 		if handle_msr(self, index, write, &mut value)
 		{
 			if !write
 			{
 				// The processor clears the higher 32 bits of RAX and RDX.
-				self.state.gpr.rax = value & u32::MAX as u64;
-				self.state.gpr.rdx = value >> 32;
+				let gpr = self.gpr_mut();
+				gpr.rax = value & u32::MAX as u64;
+				gpr.rdx = value >> 32;
 			}
 			// No exceptions happened. Advance the rip.
 			self.advance_rip();
@@ -206,6 +318,37 @@ impl SvmCustomVcpu
 		{
 			// Exception happened. Throw it into the guest.
 			cold_path();
+			self.inject_event(GENERAL_PROTECTION_FAULT, EventType::HardwareException, Some(0), true);
+		}
+	}
+
+	fn handle_xsetbv(&mut self, host_vcpu: &mut SvmVcpu)
+	{
+		if !self.read_cr4().osxsave()
+		{
+			self.inject_event(INVALID_OPCODE_FAULT, EventType::HardwareException, None, true);
+			return;
+		}
+		let gpr = self.gpr();
+		let index = gpr.rcx as u32;
+		let value = Xcr0::from_bits((gpr.rax & u32::MAX as u64) | (gpr.rdx << 32));
+		// Only the components managed by the hypervisor (i.e.: those in host XCR0) can be enabled.
+		let supported = host_vcpu.get_stack_top().host_xcr0;
+		// x87 must be enabled in xcr0 in whatever circumstances.
+		let mut valid = index == 0 && self.read_cpl() == 0 && value.x87();
+		// SSE must be enabled when AVX is enabled.
+		valid &= !value.avx() || value.sse();
+		// Unsupported bits must be cleared.
+		valid &= value.into_bits() & !supported == 0;
+		if valid
+		{
+			self.state.xcrs.xcr0 = value.into_bits();
+			// The assembly part loads the guest XCR0 from the stack top.
+			host_vcpu.get_stack_top_mut().guest_xcr0 = value.into_bits();
+			self.advance_rip();
+		}
+		else
+		{
 			self.inject_event(GENERAL_PROTECTION_FAULT, EventType::HardwareException, Some(0), true);
 		}
 	}
@@ -284,7 +427,27 @@ pub(super) static SVM_CVEXIT_HANDLER_GROUP1: [SvmCvExitHandler; SVM_MAXIMUM_CODE
 	set(&mut x, INTERCEPTED_STGI, SvmCustomVcpu::handle_unknown_instruction);
 	set(&mut x, INTERCEPTED_CLGI, SvmCustomVcpu::handle_unknown_instruction);
 	set(&mut x, INTERCEPTED_SKINIT, SvmCustomVcpu::handle_unknown_instruction);
-	set(&mut x, INTERCEPTED_XSETBV, SvmCustomVcpu::handle_unknown_instruction);
+	set(&mut x, INTERCEPTED_XSETBV, SvmCustomVcpu::handle_xsetbv);
+	set(&mut x, INTERCEPTED_VINTR, SvmCustomVcpu::handle_vintr);
+	// Exceptions requested by the user hypervisor.
+	let mut i = 0;
+	while i < 32
+	{
+		set(&mut x, INTERCEPTED_EXCEPTIONS + i, SvmCustomVcpu::handle_exception_no_error_code);
+		i += 1;
+	}
+	set(&mut x, INTERCEPTED_DF_EXCEPTION, SvmCustomVcpu::handle_exception_error_code);
+	set(&mut x, INTERCEPTED_TS_EXCEPTION, SvmCustomVcpu::handle_exception_error_code);
+	set(&mut x, INTERCEPTED_NP_EXCEPTION, SvmCustomVcpu::handle_exception_error_code);
+	set(&mut x, INTERCEPTED_SS_EXCEPTION, SvmCustomVcpu::handle_exception_error_code);
+	set(&mut x, INTERCEPTED_GP_EXCEPTION, SvmCustomVcpu::handle_exception_error_code);
+	set(&mut x, INTERCEPTED_PF_EXCEPTION, SvmCustomVcpu::handle_exception_error_code);
+	set(&mut x, INTERCEPTED_AC_EXCEPTION, SvmCustomVcpu::handle_exception_error_code);
+	set(&mut x, INTERCEPTED_CP_EXCEPTION, SvmCustomVcpu::handle_exception_error_code);
+	set(&mut x, INTERCEPTED_VC_EXCEPTION, SvmCustomVcpu::handle_exception_error_code);
+	// Exceptions intercepted for scheduler's sake.
+	set(&mut x, INTERCEPTED_MC_EXCEPTION, SvmCustomVcpu::handle_mc);
+	set(&mut x, INTERCEPTED_SX_EXCEPTION, SvmCustomVcpu::handle_sx);
 	x
 };
 

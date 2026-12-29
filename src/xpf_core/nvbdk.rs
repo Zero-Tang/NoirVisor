@@ -562,6 +562,8 @@ unsafe extern "C" {
 	pub fn nvc_store_image_info(base: *mut *mut c_void, size: *mut u32);
 	// Configuration Facility
 	pub fn noir_query_enabled_features_in_system() -> i64;
+	/// Returns how many 2MiB large pages should be reserved upon system subversion.
+	pub fn noir_query_reserved_large_pages() -> u32;
 	// String Facility
 	pub fn strlen(ptr: *const i8) -> usize;
 	// Synchronization Facility

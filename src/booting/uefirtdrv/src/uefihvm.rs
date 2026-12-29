@@ -11,9 +11,9 @@
  */
 
 #[cfg(target_arch = "x86")]
-use core::arch::x86::__cpuid;
+use core::arch::x86::{__cpuid, _rdtsc};
 #[cfg(target_arch = "x86_64")]
-use core::arch::x86_64::__cpuid;
+use core::arch::x86_64::{__cpuid, _rdtsc};
 use core::{
 	arch::naked_asm,
 	ffi::c_void,
@@ -23,15 +23,16 @@ use core::{
 	sync::atomic::{AtomicU32, Ordering},
 };
 
-use efi_helpers::{BS_TABLE, IMAGE_INFO, ST_TABLE, pe::*};
+use efi_helpers::{
+	BS_TABLE, IMAGE_INFO, ST_TABLE,
+	cfgmgr::{ConfigRecord, ConfigurationList},
+	pe::*,
+};
 use r_efi::efi::{
 	ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, EVENT_GROUP_EXIT_BOOT_SERVICES, EVT_NOTIFY_SIGNAL, Event, EventNotify, TPL_NOTIFY,
 };
 
-use crate::{
-	cfgmgr::{ConfigRecord, ConfigurationList},
-	println,
-};
+use crate::println;
 
 unsafe extern "C" {
 	fn noir_configure_qemu_debug_console(port: u16) -> u32;
@@ -39,6 +40,7 @@ unsafe extern "C" {
 	fn noir_add_section_to_ci(base: *mut c_void, size: u32, delay: bool) -> bool;
 	fn noir_activate_ci() -> bool;
 	fn nvc_logger_initialize(level: u32) -> bool;
+	fn nvc_logger_set_tsc_frequency(frequency: u64);
 	fn nvc_build_hypervisor() -> u32;
 	fn noir_generic_call(worker: extern "C" fn(*mut c_void, u32), context: *mut c_void);
 	fn noir_get_processor_count() -> u32;
@@ -101,11 +103,29 @@ pub fn init_internal_debugger()
 	}
 }
 
+/// Measures the frequency of the Time-Stamp Counter in Hz with the Stall service of UEFI.
+fn calibrate_tsc_frequency() -> u64
+{
+	const CALIBRATION_MICROSECONDS: u64 = 50_000;
+	let bs = unsafe { &*BS_TABLE.load(Ordering::Relaxed) };
+	let (begin, end) = unsafe {
+		let begin = _rdtsc();
+		(bs.stall)(CALIBRATION_MICROSECONDS as usize);
+		(begin, _rdtsc())
+	};
+	(end - begin) * (1_000_000 / CALIBRATION_MICROSECONDS)
+}
+
 pub fn init_logger() -> bool
 {
-	let configs = ConfigurationList::ref_global();
-	let level = configs.query("LogLevel").map(|record| record.unwrap_integer(5)).unwrap_or(5);
-	unsafe { nvc_logger_initialize(level) }
+	let level = ConfigurationList::ref_global().query_log_level();
+	let r = unsafe { nvc_logger_initialize(level) };
+	let tsc_frequency = calibrate_tsc_frequency();
+	println!("Time-Stamp Counter runs at {} MHz. Logs are timestamped since the processor was reset.", tsc_frequency / 1_000_000);
+	unsafe {
+		nvc_logger_set_tsc_frequency(tsc_frequency);
+	}
+	r
 }
 
 pub fn init_disasm()
@@ -137,6 +157,13 @@ extern "C" fn noir_query_enabled_features_in_system() -> u64
 		features |= FEATURE_ENABLE_IOMMU;
 	}
 	features
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn noir_query_reserved_large_pages() -> u32
+{
+	let configs = ConfigurationList::ref_global();
+	configs.query("ReservedLargePages").map(|record| record.unwrap_integer(0)).unwrap_or(0)
 }
 
 // There is no point to import an ACPI library just for this definition.

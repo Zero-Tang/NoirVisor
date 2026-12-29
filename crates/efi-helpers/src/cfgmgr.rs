@@ -12,11 +12,23 @@
 
 use core::{mem::MaybeUninit, ptr::null_mut, slice, sync::atomic::Ordering};
 
-use efi_helpers::{IMAGE_INFO, handle_protocol};
 use r_efi::protocols::{file, simple_file_system};
-use utf16_lit::utf16_null;
 
-use crate::println;
+use crate::{IMAGE_INFO, handle_protocol, println};
+
+const CONFIG_FILE_NAME: &str = "NoirVisorConfig.bin";
+/// Null-terminated UTF-16 path of the configuration file.
+const CONFIG_FILE_PATH: [u16; CONFIG_FILE_NAME.len() + 1] = {
+	let name = CONFIG_FILE_NAME.as_bytes();
+	let mut path = [0; CONFIG_FILE_NAME.len() + 1];
+	let mut i = 0;
+	while i < name.len()
+	{
+		path[i] = name[i] as u16;
+		i += 1;
+	}
+	path
+};
 
 #[repr(C)]
 struct RelativeAddress(u32);
@@ -78,7 +90,7 @@ impl ConfigurationList
 				{
 					let root_file = unsafe { &*root_file_ptr };
 					let mut cfg_file_ptr: *mut file::Protocol = null_mut();
-					let mut cfg_file_path = utf16_null!("NoirVisorConfig.bin");
+					let mut cfg_file_path = CONFIG_FILE_PATH;
 					let st = unsafe {
 						(root_file.open)(root_file_ptr, &raw mut cfg_file_ptr, cfg_file_path.as_mut_ptr(), file::MODE_READ, 0)
 					};
@@ -118,6 +130,28 @@ impl ConfigurationList
 		}
 	}
 
+	/// Queries the log filter level specified by the `LogLevel` configuration.
+	///
+	/// The level can be specified by either its name (case-insensitive) or its number.
+	/// The returned value is the level number, where 0 means off and 5 means trace.
+	pub fn query_log_level(&self) -> u32
+	{
+		match self.query("LogLevel")
+		{
+			Some(ConfigRecord::String(name)) => match LOG_LEVEL_NAMES.iter().position(|x| x.eq_ignore_ascii_case(name))
+			{
+				Some(i) => i as u32,
+				None =>
+				{
+					println!("Unknown log level \"{name}\"! Falling back to \"{}\"...", LOG_LEVEL_NAMES[DEFAULT_LOG_LEVEL as usize]);
+					DEFAULT_LOG_LEVEL
+				}
+			},
+			Some(record) => record.unwrap_integer(DEFAULT_LOG_LEVEL),
+			None => DEFAULT_LOG_LEVEL,
+		}
+	}
+
 	pub fn query<'a>(&self, name: &str) -> Option<ConfigRecord<'a>>
 	{
 		let addresses = unsafe { slice::from_raw_parts(self.record_offsets.as_ptr(), self.record_count as usize) };
@@ -128,6 +162,11 @@ impl ConfigurationList
 		}
 	}
 }
+
+/// Names of log filter levels. The index of each name is its level number.
+pub const LOG_LEVEL_NAMES: [&str; 6] = ["off", "error", "warn", "info", "debug", "trace"];
+/// The default log filter level (trace).
+pub const DEFAULT_LOG_LEVEL: u32 = 5;
 
 static mut CONFIGURATION_BUFFER: MaybeUninit<[u8; 512]> = MaybeUninit::uninit();
 

@@ -70,6 +70,7 @@ pub struct CvmHypercallSetMappingContext
 // CVM Virtual Processor Interfaces
 pub const CVM_HYPERCALL_RUN_VCPU: u32 = 0x10020;
 pub const CVM_HYPERCALL_REQUEST_EVENT: u32 = 0x10021;
+pub const CVM_HYPERCALL_SET_VCPU_OPTION: u32 = 0x10022;
 
 #[repr(C)]
 pub struct CvmHypercallRunVcpuContext
@@ -84,4 +85,14 @@ pub struct CvmHypercallRequestEventContext
 	pub handle: u32,
 	pub vcpu_id: u32,
 	pub event: CvmRequestedEvent,
+}
+
+#[repr(C)]
+pub struct CvmHypercallSetVcpuOptionContext
+{
+	pub handle: u32,
+	pub vcpu_id: u32,
+	pub option: u32,
+	pub rsvd: u32,
+	pub value: u64,
 }

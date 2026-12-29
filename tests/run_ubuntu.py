@@ -76,10 +76,15 @@ KERNEL_LOG_PATTERN=re.compile("|".join([
 	r"Kernel panic",
 	r"Hardware Error",
 	r"Machine check",
-	r"clocksource.*unstable",
 	# A RDMSR or WRMSR in the kernel raised #GP.
 	r"unchecked MSR access error",
 ]))
+# Kernel messages that are reported without failing the check.
+# The clocksource watchdog compares the TSC with an emulated timer (e.g.: HPET). It may distrust the TSC if the VM is
+# delayed between the two reads. This can happen on busy or nested hosts, so it does not prove a hypervisor problem.
+KERNEL_LOG_WARNING_PATTERN=re.compile(r"clocksource.*unstable")
+# Number of messages to print after each matching message. (e.g.: the clocksource watchdog prints its measurements there.)
+KERNEL_LOG_CONTEXT=4
 # Taint flags that indicate a kernel problem: (bit, flag, description).
 # Other flags (e.g.: O and E for LTP's test modules) are expected.
 BAD_TAINT_FLAGS=[
@@ -117,6 +122,12 @@ def usage():
 	print("  -ltp-run <regex>     Run only the tests matching the regular expression. (Default: all tests)")
 	print("  -ltp-skip <regex>    Skip the tests matching the regular expression. Pass \"\" to skip nothing.")
 	print("                       (Default: \"{}\")".format(DEFAULT_LTP_SKIP))
+	print("  -ltp-suite-timeout <time>")
+	print("                       Time before kirk stops a whole suite. (Default: kirk's default, 1h)")
+	print("  -ltp-exec-timeout <time>")
+	print("                       Time before kirk stops a single test. (Default: kirk's default, 1h)")
+	print("                       kirk also scales LTP's own time limit of each test to 90% of this time.")
+	print("                       A time is a number with an optional unit: s, m, h or d. (e.g.: 90m)")
 	print("  -no-kernel-log-check Do not fail if the guest kernel logged warnings or got tainted.")
 	print("  -log-dir <path>      Directory to keep serial and debug-console logs. (Default: a temporary directory)")
 	print("  -quiet               Do not echo the serial console to stdout.")
@@ -254,29 +265,64 @@ def extract_summary(output):
 	summary=[l for l in lines[start:] if l and l!="Session stopped"]
 	return "\n".join(summary)
 
+def format_messages(lines,matches):
+	"""Format the kernel messages at the indices in "matches" along with the messages that follow them."""
+	# Too many messages are not helpful. The first ones are the most important.
+	shown=sorted({j for i in matches[:20] for j in range(i,min(i+1+KERNEL_LOG_CONTEXT,len(lines)))})
+	# Mark the matching messages so that they can be told apart from the messages that follow them.
+	output=["    {} {}".format(">" if i in matches else " ",lines[i]) for i in shown]
+	if len(matches)>20:
+		output.append("    ...")
+	return output
+
 def check_kernel(console,password):
-	"""Check the guest kernel's log and taint flags. Return a list of problems, which is empty if nothing is wrong."""
+	"""Check the guest kernel's log and taint flags. Return a list of problems and a list of warnings.
+	Both are empty if nothing is wrong. Only the problems should fail the test."""
 	# kirk only counts test results. Hypervisor bugs often show up as kernel warnings while the tests still pass.
 	problems=[]
+	warnings=[]
 	taint_text=run_command(console,"cat /proc/sys/kernel/tainted",60,password).strip()
 	try:
 		taint=int(taint_text)
 	except ValueError:
-		return ["Failed to read the taint flags of the kernel (\"{}\").".format(taint_text)]
+		return ["Failed to read the taint flags of the kernel (\"{}\").".format(taint_text)],[]
 	for bit,flag,description in BAD_TAINT_FLAGS:
 		if taint&(1<<bit):
 			problems.append("The kernel is tainted with {} ({}).".format(flag,description))
 	# Only the messages with warning or higher level are needed.
 	# Read them from the journal rather than the kernel's ring buffer: some tests (e.g.: kmsg01) clear the ring buffer.
 	log=run_command(console,"sudo journalctl -k -b -p warning --no-pager -o short-monotonic",120,password)
-	lines=[l.rstrip() for l in log.split("\n") if KERNEL_LOG_PATTERN.search(l)]
-	if lines:
-		problems.append("The kernel logged {} suspicious message(s):".format(len(lines)))
-		# Too many messages are not helpful. The first ones are the most important.
-		problems+=["    "+l for l in lines[:20]]
-		if len(lines)>20:
-			problems.append("    ...")
-	return problems
+	lines=[l.rstrip() for l in log.split("\n") if l.strip()]
+	matches=[i for i,l in enumerate(lines) if KERNEL_LOG_PATTERN.search(l)]
+	if matches:
+		problems.append("The kernel logged {} suspicious message(s):".format(len(matches)))
+		problems+=format_messages(lines,matches)
+	matches=[i for i,l in enumerate(lines) if KERNEL_LOG_WARNING_PATTERN.search(l) and i not in matches]
+	if matches:
+		warnings.append("The kernel marked a clocksource as unstable:")
+		warnings+=format_messages(lines,matches)
+	return problems,warnings
+
+def print_debugcon_log(path):
+	"""Print NoirVisor's debug-console log. CI services (e.g.: GitHub Actions) don't keep the files the script writes."""
+	try:
+		with open(path,"r",encoding="utf-8",errors="replace") as f:
+			dcon=f.read()
+	except OSError as e:
+		print("[run_ubuntu] Failed to read the debug-console log: {}".format(e))
+		return
+	# GitHub Actions folds the lines between these commands, so that a long log does not bury the results.
+	github=os.environ.get("GITHUB_ACTIONS")=="true"
+	print("\n========== NoirVisor Debug-Console Log ==========")
+	if github:
+		print("::group::NoirVisor Debug-Console Log ({} lines)".format(dcon.count("\n")))
+	sys.stdout.write(dcon)
+	if dcon and not dcon.endswith("\n"):
+		sys.stdout.write("\n")
+	if github:
+		print("::endgroup::")
+	print("=================================================")
+	sys.stdout.flush()
 
 def check_results(output):
 	"""Check kirk's final summary. Return a list of problems, which is empty if all tests passed."""
@@ -315,6 +361,8 @@ if __name__=="__main__":
 	ltp_suites=DEFAULT_LTP_SUITES
 	ltp_run=None
 	ltp_skip=DEFAULT_LTP_SKIP
+	ltp_suite_timeout=None
+	ltp_exec_timeout=None
 	log_dir=None
 	echo=True
 	kernel_log_check=True
@@ -365,6 +413,12 @@ if __name__=="__main__":
 		elif arg=="-ltp-skip":
 			i+=1
 			ltp_skip=sys.argv[i]
+		elif arg=="-ltp-suite-timeout":
+			i+=1
+			ltp_suite_timeout=sys.argv[i]
+		elif arg=="-ltp-exec-timeout":
+			i+=1
+			ltp_exec_timeout=sys.argv[i]
 		elif arg=="-log-dir":
 			i+=1
 			log_dir=sys.argv[i]
@@ -388,7 +442,18 @@ if __name__=="__main__":
 			except re.error as e:
 				print("Invalid regular expression \"{}\": {}".format(pattern,e))
 				exit(1)
+	# kirk accepts a number of seconds, optionally followed by a unit.
+	for name,value in [("-ltp-suite-timeout",ltp_suite_timeout),("-ltp-exec-timeout",ltp_exec_timeout)]:
+		if value is not None and not re.fullmatch(r"[0-9]+[smhd]?",value):
+			print("Invalid time \"{}\" for {}! Specify a number with an optional unit: s, m, h or d.".format(value,name))
+			exit(1)
+	# kirk derives LTP_TIMEOUT_MUL from the execution timeout, so that LTP's own time limit of a test is 90% of it.
+	# Therefore, LTP_TIMEOUT_MUL is not exposed: specifying it would replace the derived value.
 	ltp_command="sudo ./kirk -f {}".format(" ".join(shlex.quote(s) for s in ltp_suites.split()))
+	if ltp_suite_timeout is not None:
+		ltp_command+=" -T {}".format(ltp_suite_timeout)
+	if ltp_exec_timeout is not None:
+		ltp_command+=" -t {}".format(ltp_exec_timeout)
 	if ltp_run:
 		ltp_command+=" -p {}".format(shlex.quote(ltp_run))
 	if ltp_skip:
@@ -468,6 +533,7 @@ if __name__=="__main__":
 	summary=None
 	ltp_problems=None
 	kernel_problems=None
+	kernel_warnings=None
 	serial_log=open(serial_log_path,"w",encoding="utf-8",errors="replace")
 	console=None
 	try:
@@ -504,7 +570,7 @@ if __name__=="__main__":
 		if kirk_rc!="0":
 			ltp_problems.append("kirk exited with code {}.".format(kirk_rc))
 		if kernel_log_check:
-			kernel_problems=check_kernel(console,password)
+			kernel_problems,kernel_warnings=check_kernel(console,password)
 		# Shut down the VM.
 		console.send_line("sudo poweroff")
 		try:
@@ -536,6 +602,7 @@ if __name__=="__main__":
 		serial_log.close()
 		if log_dir!=temp_dir:
 			shutil.rmtree(temp_dir,ignore_errors=True)
+	print_debugcon_log(debugcon_log_path)
 	if summary is not None:
 		print("\n========== LTP Summary ==========")
 		print(summary)
@@ -546,6 +613,10 @@ if __name__=="__main__":
 			print("  - {}".format(p))
 	elif ltp_problems is not None:
 		print("[run_ubuntu] LTP passed.")
+	if kernel_warnings:
+		print("[run_ubuntu] Kernel check warnings (these do not fail the test):")
+		for p in kernel_warnings:
+			print("  - {}".format(p) if not p.startswith(" ") else p)
 	if kernel_problems:
 		print("[run_ubuntu] Kernel check failed:")
 		for p in kernel_problems:

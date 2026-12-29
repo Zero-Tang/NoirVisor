@@ -17,6 +17,7 @@ use alloc::{
 use core::{
 	ffi::c_void,
 	ptr::null_mut,
+	ptr::{read_volatile, write_volatile},
 	slice,
 	sync::atomic::{AtomicBool, Ordering},
 };
@@ -38,9 +39,10 @@ use crate::{
 		nvbdk::*,
 		x86::{
 			crdr::{Cr0, Cr4, Dr6, Dr7},
-			interrupts::MACHINE_CHECK_ABORT,
+			interrupts::{DEBUG_FAULT_OR_TRAP, EventType, MACHINE_CHECK_ABORT, NMI_INTERRUPT, PAGE_FAULT},
 			msr::Efer,
 			rflags::Rflags,
+			xstate::BoxedXState,
 		},
 	},
 };
@@ -56,6 +58,10 @@ pub struct SvmCvHostVcpuState
 	pub dr1: u64,
 	pub dr2: u64,
 	pub dr3: u64,
+	/// The XCR0 of the subverted host while a CVM vCPU is running.
+	pub xcr0: u64,
+	/// The extended states of the subverted host while a CVM vCPU is running.
+	pub xstate: BoxedXState,
 	pub from_vcpu: Option<(CvmHandle, u32)>,
 }
 
@@ -63,31 +69,77 @@ impl Default for SvmCvHostVcpuState
 {
 	fn default() -> Self
 	{
-		unsafe { core::mem::zeroed() }
+		Self { gpr: GprState::default(), dr0: 0, dr1: 0, dr2: 0, dr3: 0, xcr0: 0, xstate: BoxedXState::null(), from_vcpu: None }
 	}
 }
 
 impl SvmVcpu
 {
+	/// Returns the GPR state of the subverted host, wherever it currently lives.
+	///
+	/// While a CVM vCPU is scheduled, the GPR state on the stack belongs to the CVM vCPU,
+	/// and the GPR state of the subverted host is saved in `cv_host_save`.
+	#[inline(always)]
+	pub(super) fn host_gpr(&self) -> &GprState
+	{
+		let stack_top = self.get_stack_top();
+		if stack_top.custom_vcpu.is_null() { &stack_top.gpr_state } else { &self.cv_host_save.gpr }
+	}
+
+	/// Returns the mutable GPR state of the subverted host, wherever it currently lives.
+	#[inline(always)]
+	pub(super) fn host_gpr_mut(&mut self) -> &mut GprState
+	{
+		if self.get_stack_top().custom_vcpu.is_null() { &mut self.get_stack_top_mut().gpr_state } else { &mut self.cv_host_save.gpr }
+	}
+
+	/// Copies the extended states between the XSAVE area on the stack top and the specified buffers.
+	///
+	/// The assembly part saves the extended states into the XSAVE area on the stack top upon VM-Exit,
+	/// and restores them from the same area before resuming the guest. Therefore, swapping the contents
+	/// of the area effectively switches the extended states.
+	fn swap_xstate(&mut self, save_to: *mut u8, load_from: *const u8, size: usize)
+	{
+		let area: *mut u8 = self.get_stack_top().xsave_state.cast();
+		unsafe {
+			core::ptr::copy_nonoverlapping(area, save_to, size);
+			core::ptr::copy_nonoverlapping(load_from, area, size);
+		}
+	}
+
+	fn cv_xstate_size(&self, cvcpu: &SvmCustomVcpu) -> usize
+	{
+		self.host_xsave.size().min(self.cv_host_save.xstate.size()).min(cvcpu.state.xsaves_state.size())
+	}
+
 	pub(super) fn switch_world_to_guest(&mut self, cvcpu: &mut SvmCustomVcpu)
 	{
+		// Synchronize the state from VPCB at first, so that the registers modified by the user hypervisor take effect.
+		cvcpu.state.sync_from_vpcb(unsafe { &mut *cvcpu.vpcb });
 		// Save states not defined in VMCB.
 		self.cv_host_save.gpr = self.get_stack_top().gpr_state;
+		self.cv_host_save.xcr0 = self.get_stack_top().guest_xcr0;
 		self.cv_host_save.dr0 = read_dr0();
 		self.cv_host_save.dr1 = read_dr1();
 		self.cv_host_save.dr2 = read_dr2();
 		self.cv_host_save.dr3 = read_dr3();
 		// Load states not defined in VMCB.
 		self.get_stack_top_mut().gpr_state = cvcpu.state.gpr;
+		// The GPRs of the vCPU live on the stack until the world is switched back to the host.
+		cvcpu.gpr_state = &raw mut self.get_stack_top_mut().gpr_state;
+		self.get_stack_top_mut().guest_xcr0 = cvcpu.state.xcrs.xcr0;
 		write_dr0(cvcpu.state.drs.dr0);
 		write_dr1(cvcpu.state.drs.dr1);
 		write_dr2(cvcpu.state.drs.dr2);
 		write_dr3(cvcpu.state.drs.dr3);
-		// XSAVE State's save/load will be defered to assembly part.
-		// Synchronize the state from VPCB.
-		cvcpu.state.sync_from_vpcb(unsafe { &mut *cvcpu.vpcb });
+		// Switch the extended states. The assembly part will load them from the stack top.
+		let size = self.cv_xstate_size(cvcpu);
+		let host_buff = self.cv_host_save.xstate.as_mut_ptr();
+		self.swap_xstate(host_buff, cvcpu.state.xsaves_state.as_ptr(), size);
 		// Synchronize the state into VMCB.
 		cvcpu.sync_to_vmcb();
+		// Deliver the requested events.
+		cvcpu.prepare_event_injection();
 		// Switch VMCB.
 		self.get_stack_top_mut().guest_vmcb_pa = cvcpu.vmcb.phys;
 		self.get_stack_top_mut().custom_vcpu = (&raw mut *cvcpu).cast();
@@ -100,19 +152,29 @@ impl SvmVcpu
 	pub(super) fn switch_world_to_host(&mut self, cvcpu: &mut SvmCustomVcpu)
 	{
 		// Save states not defined in VMCB.
+		// Note: the rax and rsp on the stack are already loaded from VMCB by the exit handler.
 		cvcpu.state.gpr = self.get_stack_top().gpr_state;
+		cvcpu.gpr_state = null_mut();
+		cvcpu.state.xcrs.xcr0 = self.get_stack_top().guest_xcr0;
 		cvcpu.state.drs.dr0 = read_dr0();
 		cvcpu.state.drs.dr1 = read_dr1();
 		cvcpu.state.drs.dr2 = read_dr2();
 		cvcpu.state.drs.dr3 = read_dr3();
 		// Load states not defined in VMCB.
 		self.get_stack_top_mut().gpr_state = self.cv_host_save.gpr;
+		self.get_stack_top_mut().guest_xcr0 = self.cv_host_save.xcr0;
 		write_dr0(self.cv_host_save.dr0);
 		write_dr1(self.cv_host_save.dr1);
 		write_dr2(self.cv_host_save.dr2);
 		write_dr3(self.cv_host_save.dr3);
+		// Switch the extended states. The assembly part will load them from the stack top.
+		let size = self.cv_xstate_size(cvcpu);
+		let host_buff = self.cv_host_save.xstate.as_ptr();
+		self.swap_xstate(cvcpu.state.xsaves_state.as_mut_ptr(), host_buff, size);
 		// Synchronize the state from VMCB.
 		cvcpu.sync_from_vmcb();
+		// Report the interruptibility of the vCPU.
+		cvcpu.report_vcpu_state();
 		// Synchronize the state into VPCB.
 		cvcpu.state.sync_to_vpcb(unsafe { &mut *cvcpu.vpcb });
 		// Switch VMCB.
@@ -145,7 +207,18 @@ pub struct SvmCustomVcpu
 	vmcb: MemoryDescriptor<1, c_void>,
 	/// The VPCB of the vCPU.
 	pub(super) vpcb: *mut Vpcb,
+	/// The GPR state on the stack of the host vCPU while this vCPU is running. Null if this vCPU is not running.
+	///
+	/// While the vCPU is running, its GPRs live on the stack instead of `state.gpr`, so that the VM-Exit handlers
+	/// do not have to copy the GPRs back and forth.
+	gpr_state: *mut GprState,
 	apic_backing: Option<MemoryDescriptor<1, c_void>>,
+	/// The event requested by the user hypervisor, yet to be delivered, along with its payload.
+	pub(super) pending_event: Option<(EventInjection, u64)>,
+	/// Deliver `cpuid` instructions to the user hypervisor.
+	pub(super) intercept_cpuid: bool,
+	/// Exceptions to be delivered to the user hypervisor.
+	pub(super) user_exception_bitmap: u32,
 	current_as_id: u32,
 	proc_id: u32,
 	apic_id: u32,
@@ -172,11 +245,15 @@ impl SvmCustomVcpu
 		let mut vcpu = Self {
 			vmcb,
 			vpcb,
+			gpr_state: null_mut(),
 			state,
 			shared: Arc::downgrade(shared),
 			decoded_instruction: Instruction::new([0; 15]),
 			shadow_bits: SvmCustomVcpuShadowedState::new(),
 			apic_backing: None,
+			pending_event: None,
+			intercept_cpuid: false,
+			user_exception_bitmap: 0,
 			current_as_id: CVM_MAPPING_ASID_DEFAULT,
 			proc_id: u32::MAX,
 			apic_id: vcpu_id,
@@ -208,6 +285,9 @@ impl SvmCustomVcpu
 		.with_skinit(true)
 		.with_xsetbv(true);
 
+	/// Exceptions that must always be intercepted for scheduler's sake.
+	const REQUIRED_EXCEPTION_BITMAP: u32 = (1 << MACHINE_CHECK_ABORT) | (1 << SECURITY_EXCEPTION_FAULT);
+
 	fn init_vmcb(&mut self)
 	{
 		let shared = self.shared.upgrade().unwrap();
@@ -216,7 +296,7 @@ impl SvmCustomVcpu
 		self.write_intercept_cr_readv(1 << 4);
 		self.write_intercept_cr_writev(1 << 4);
 		// #MC and #SX must be intercepted for scheduler's sake.
-		self.write_intercept_exception((1 << MACHINE_CHECK_ABORT) | (1 << SECURITY_EXCEPTION_FAULT));
+		self.write_intercept_exception(Self::REQUIRED_EXCEPTION_BITMAP);
 		// Intercept sensitive instructions.
 		self.write_intercept_vector1(Self::INITIAL_IV1);
 		self.write_intercept_vector2(Self::INITIAL_IV2);
@@ -235,8 +315,7 @@ impl SvmCustomVcpu
 
 	fn sync_from_vmcb(&mut self)
 	{
-		self.state.gpr.rax = self.read_rax();
-		self.state.gpr.rsp = self.read_rsp();
+		// Note: GPRs (including rax and rsp) are synchronized into `self.state.gpr` by `switch_world_to_host`.
 		self.state.rflags = self.read_rflags().into_bits();
 		self.state.rip = self.read_rip();
 
@@ -312,6 +391,189 @@ impl SvmCustomVcpu
 		// Force a full flush.
 		self.write_clean_field(VmcbCleanField::NONE_CACHED);
 		self.write_tlb_control(TLB_CONTROL_FLUSH_GUEST_TLB);
+	}
+
+	/// Checks if the vCPU is able to accept a maskable interrupt right now.
+	pub(super) fn is_interruptible(&self) -> bool
+	{
+		self.read_rflags().r#if() && !self.read_guest_interrupt().interrupt_shadow()
+	}
+
+	/// Requests a VM-Exit as soon as the vCPU is able to accept a maskable interrupt.
+	pub(super) fn arm_interrupt_window(&mut self)
+	{
+		let avic = self.read_avic_control().with_v_irq(true).with_v_ignore_tpr(true).with_v_intr_prio(0xF).with_v_intr_vector(0);
+		self.write_avic_control(avic);
+		let iv1 = self.read_intercept_vector1().with_virt_intr(true);
+		self.write_intercept_vector1(iv1);
+	}
+
+	/// Cancels the request of VM-Exit for interrupt window.
+	pub(super) fn disarm_interrupt_window(&mut self)
+	{
+		let avic = self.read_avic_control().with_v_irq(false).with_v_ignore_tpr(false);
+		self.write_avic_control(avic);
+		let iv1 = self.read_intercept_vector1().with_virt_intr(false);
+		self.write_intercept_vector1(iv1);
+	}
+
+	/// Writes the event into VMCB so that it will be delivered upon the next VM-Entry.
+	pub(super) fn inject_requested_event(&mut self, event: EventInjection, payload: u64)
+	{
+		if event.event_type() == EventType::HardwareException as u8
+		{
+			// Some exceptions carry a payload that must be loaded prior to delivery.
+			match event.vector()
+			{
+				PAGE_FAULT => self.write_cr2(payload),
+				DEBUG_FAULT_OR_TRAP => self.write_dr6(Dr6::from_bits(payload)),
+				_ =>
+				{}
+			}
+		}
+		self.write_event_injection(event);
+	}
+
+	/// Delivers the events requested by the user hypervisor. It must be called right before VM-Entry.
+	fn prepare_event_injection(&mut self)
+	{
+		let request_window = unsafe { read_volatile(&raw const (*self.vpcb).request_interrupt_window) };
+		self.disarm_interrupt_window();
+		if self.read_event_injection().valid()
+		{
+			// An event is already scheduled (e.g.: re-injection of an event whose delivery was interrupted).
+			// Defer the requested event until the vCPU is able to accept it.
+			if self.pending_event.is_some() || request_window
+			{
+				self.arm_interrupt_window();
+			}
+			return;
+		}
+		if let Some((event, payload)) = self.pending_event
+		{
+			if event.event_type() != EventType::ExternalInterrupt as u8 || self.is_interruptible()
+			{
+				self.inject_requested_event(event, payload);
+				self.pending_event = None;
+			}
+			else
+			{
+				// The vCPU is not able to accept the maskable interrupt right now.
+				self.arm_interrupt_window();
+				return;
+			}
+		}
+		if request_window
+		{
+			self.arm_interrupt_window();
+		}
+	}
+
+	/// Reports the interruptibility of the vCPU into the VPCB.
+	fn report_vcpu_state(&mut self)
+	{
+		let shadow = self.read_guest_interrupt().interrupt_shadow();
+		let state = CvmVcpuStateFlags::new()
+			.with_interrupt_shadow(shadow)
+			.with_interruptible(self.is_interruptible())
+			.with_event_pending(self.pending_event.is_some());
+		self.vpcb_mut().vcpu_state = state;
+	}
+
+	/// Consumes the rescission request from the user hypervisor.
+	pub(super) fn take_rescission(&mut self) -> bool
+	{
+		unsafe {
+			let p = &raw mut (*self.vpcb).request_rescission;
+			let r = read_volatile(p);
+			if r
+			{
+				write_volatile(p, false);
+			}
+			r
+		}
+	}
+
+	/// Requests an event to be delivered to the vCPU.
+	pub(super) fn request_event(&mut self, event: &CvmRequestedEvent) -> Result<(), Status>
+	{
+		if self.pending_event.is_some()
+		{
+			return Err(Status::EVENT_PENDING);
+		}
+		let info = event.info;
+		let (vector, event_type, has_error_code) = match info.r#type()
+		{
+			CVM_EVENT_TYPE_EXTERNAL_INTERRUPT => (info.vector(), EventType::ExternalInterrupt, false),
+			CVM_EVENT_TYPE_NMI => (NMI_INTERRUPT, EventType::NonMaskableInterrupt, false),
+			CVM_EVENT_TYPE_HARDWARE_EXCEPTION =>
+			{
+				// Vector 2 is NMI rather than an exception. Vectors above 31 are not exceptions.
+				if info.vector() >= 32 || info.vector() == NMI_INTERRUPT
+				{
+					return Err(Status::INVALID_PARAMETER);
+				}
+				(info.vector(), EventType::HardwareException, info.has_error_code())
+			}
+			CVM_EVENT_TYPE_SOFTWARE_INTERRUPT => (info.vector(), EventType::SoftwareInterrupt, false),
+			_ => return Err(Status::INVALID_PARAMETER),
+		};
+		if info.has_error_code() && !has_error_code
+		{
+			return Err(Status::INVALID_PARAMETER);
+		}
+		let evt = EventInjection::construct(vector, event_type, has_error_code, true, event.error_code);
+		self.pending_event = Some((evt, event.payload));
+		Ok(())
+	}
+
+	/// Sets an option of the vCPU.
+	pub(super) fn set_option(&mut self, option: u32, value: u64) -> Result<(), Status>
+	{
+		match option
+		{
+			CVM_VCPU_OPTION_INTERCEPT_CPUID =>
+			{
+				self.intercept_cpuid = value != 0;
+				Ok(())
+			}
+			CVM_VCPU_OPTION_INTERCEPT_EXCEPTIONS =>
+			{
+				// Exceptions intercepted for scheduler's sake cannot be handled by the user hypervisor.
+				let Ok(bitmap) = u32::try_from(value)
+				else
+				{
+					return Err(Status::INVALID_PARAMETER);
+				};
+				if bitmap & Self::REQUIRED_EXCEPTION_BITMAP != 0
+				{
+					return Err(Status::INVALID_PARAMETER);
+				}
+				self.user_exception_bitmap = bitmap;
+				self.write_intercept_exception(Self::REQUIRED_EXCEPTION_BITMAP | bitmap);
+				Ok(())
+			}
+			_ => Err(Status::INVALID_PARAMETER),
+		}
+	}
+
+	/// Returns the GPR state of the vCPU, wherever it currently lives.
+	#[inline(always)]
+	pub(super) fn gpr(&self) -> &GprState
+	{
+		if self.gpr_state.is_null() { &self.state.gpr } else { unsafe { &*self.gpr_state } }
+	}
+
+	/// Returns the mutable GPR state of the vCPU, wherever it currently lives.
+	#[inline(always)]
+	pub(super) fn gpr_mut(&mut self) -> &mut GprState
+	{
+		if self.gpr_state.is_null() { &mut self.state.gpr } else { unsafe { &mut *self.gpr_state } }
+	}
+
+	pub(super) fn vpcb_mut<'a>(&mut self) -> &'a mut Vpcb
+	{
+		unsafe { &mut *self.vpcb }
 	}
 
 	pub(super) fn translate(&self, gpa: u64) -> Option<(u64, bool, bool)>
@@ -426,9 +688,19 @@ impl CvmHvOps for SvmHypervisor
 			}
 			handle = Some(vm_list_lk.len());
 		}
-		// Because we have previously reserved a spot, this push won't panic.
-		vm_list_lk.push(Some(Arc::new(RwLock::new(SvmCustomVm::new(2)?))));
-		Ok(CvmHandle(handle.unwrap() as u32))
+		let handle = handle.unwrap();
+		let vm = Some(Arc::new(RwLock::new(SvmCustomVm::new(2)?)));
+		if handle < vm_list_lk.len()
+		{
+			// Recycle the released handle.
+			vm_list_lk[handle] = vm;
+		}
+		else
+		{
+			// Because we have previously reserved a spot, this push won't panic.
+			vm_list_lk.push(vm);
+		}
+		Ok(CvmHandle(handle as u32))
 	}
 
 	fn delete_vm(&self, vm: CvmHandle) -> Result<(), Status>
@@ -454,18 +726,24 @@ impl CvmHvOps for SvmHypervisor
 			error!("The VM Handle ({}) is invalid!", vm.0);
 			return Err(Status::INVALID_PARAMETER);
 		};
+		if vcpu_id >= SVM_CUSTOM_VCPU_LIMIT
+		{
+			error!("The vCPU ID ({vcpu_id}) exceeds the limit!");
+			return Err(Status::INVALID_PARAMETER);
+		}
 		let vm_lk = vm.read();
 		let mut vcpu_list_lk = vm_lk.vcpus.write();
 		if vcpu_id >= vcpu_list_lk.len()
 		{
-			// The vCPU ID is greater than the list. Reserve space.
-			let rsvd_count = vcpu_list_lk.len() + 1;
-			vcpu_list_lk.try_reserve(rsvd_count)?;
-			// Fill the new area with None.
-			for _ in 0..rsvd_count
-			{
-				vcpu_list_lk.push(None);
-			}
+			// The vCPU ID is greater than the list. Reserve space and fill the new area with None.
+			let new_len = vcpu_id + 1;
+			let additional = new_len - vcpu_list_lk.len();
+			vcpu_list_lk.try_reserve(additional)?;
+			vcpu_list_lk.resize_with(new_len, || None);
+		}
+		if vcpu_list_lk[vcpu_id].is_some()
+		{
+			return Err(Status::VCPU_ALREADY_CREATED);
 		}
 		info!("Using VPCB 0x{vpcb_hpa:X} for vCPU {vcpu_id}...");
 		vcpu_list_lk[vcpu_id] =
@@ -493,6 +771,13 @@ impl CvmHvOps for SvmHypervisor
 
 	fn set_mapping(&self, vm: CvmHandle, info: &CvmMapping, hpa_list: &[u64]) -> Result<(), Status>
 	{
+		// AMD-V does not support write-only or execute-only mappings.
+		let flags = info.flags;
+		if (flags.write() || flags.execute()) && !flags.read()
+		{
+			error!("Unsupported mapping permission: {flags:?}!");
+			return Err(Status::INVALID_PARAMETER);
+		}
 		if page_mult(hpa_list.len()) != info.size as usize
 		{
 			error!("The mapping size (0x{:X}) does not equal to HPA-list length (0x{:X})!", hpa_list.len(), info.size);
@@ -807,7 +1092,7 @@ impl SvmCustomNptManagerL4
 		let s = self.pte[i].as_slice_mut();
 		s[pte_index] = NptPte::from_bits(0).with_user(true);
 		s[pte_index].set_present(flags.read());
-		s[pte_index].set_write(flags.read());
+		s[pte_index].set_write(flags.write());
 		s[pte_index].set_nx(!flags.execute());
 		s[pte_index].set_page_base(page_4kb_count(hpa));
 		Ok(())
@@ -817,8 +1102,8 @@ impl SvmCustomNptManagerL4
 	{
 		for (i, &pa) in hpa.iter().enumerate()
 		{
-			info!("Mapping page {i} for GPA-Base: 0x{gpa:X}, HPA=0x{pa:X}");
-			self.set_pte_map(gpa + i as u64, pa, flags)?;
+			trace!("Mapping page {i} for GPA-Base: 0x{gpa:X}, HPA=0x{pa:X}");
+			self.set_pte_map(gpa + page_4kb_mult(i as u64), pa, flags)?;
 		}
 		Ok(())
 	}

@@ -769,8 +769,12 @@ pub(super) fn create_iommu(acpi_tables: &[*const IoVirtualizationReportingStruct
 		info!("Extended Capability of IOMMU BAR 0x{:X}, {ext_cap:X?}", iommu.bar.phys);
 		// Guest Translation must be supported in order to protect from DMA attacks.
 		req_sup &= ext_cap.gt_sup();
-		// Hardware Error Registers must be supported in order to keep track of errors.
-		req_sup &= ext_cap.he_sup();
+		// Hardware Error Registers only provide extra diagnostics. DMA protection does not rely on them.
+		// Some implementations (e.g.: QEMU 11.2 and later) don't support them.
+		if !ext_cap.he_sup()
+		{
+			warn!("IOMMU 0x{:X} does not support Hardware Error Registers!", iommu.bar.phys);
+		}
 	}
 	if req_sup
 	{

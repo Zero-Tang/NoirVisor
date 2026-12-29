@@ -323,13 +323,14 @@ impl PageAllocationManager
 		PageAllocIter { index: 0, source: self }
 	}
 
-	fn new_blank(&mut self) -> usize
+	/// Adds a blank large page to the list. Returns `None` if the list is full or the system is out of memory.
+	fn try_new_blank(&mut self) -> Option<usize>
 	{
 		if self.list.len() == self.list.capacity()
 		{
-			panic!("NoirVisor has exceeded 128MiB Internal allocation limit!");
+			return None;
 		}
-		let info = PageAllocationInformation::new().expect("Failed to allocate new 2MiB Page!");
+		let info = PageAllocationInformation::new()?;
 		match self.list.binary_search_by(|x| x.descriptor.phys.cmp(&info.descriptor.phys))
 		{
 			Ok(i) =>
@@ -343,9 +344,18 @@ impl PageAllocationManager
 			Err(i) =>
 			{
 				self.list.insert(i, info);
-				i
+				Some(i)
 			}
 		}
+	}
+
+	fn new_blank(&mut self) -> usize
+	{
+		if self.list.len() == self.list.capacity()
+		{
+			panic!("NoirVisor has exceeded 128MiB Internal allocation limit!");
+		}
+		self.try_new_blank().expect("Failed to allocate new 2MiB Page!")
 	}
 
 	fn new_full(&mut self) -> usize
@@ -460,6 +470,24 @@ pub fn print_allocation()
 	{
 		sysdprintln!("Large Page {i}: {x}");
 	}
+}
+
+/// ## `reserve_large_pages` function
+/// Reserves `count` blank 2MiB large pages for the internal allocator, so that later allocations can be
+/// served without asking the system for memory. This is not a cap: the allocator still asks the system
+/// for more large pages when the reserved ones are exhausted.
+///
+/// Returns the number of large pages actually reserved, which can be less than `count` if the system
+/// is out of memory or the internal allocation limit is reached.
+pub fn reserve_large_pages(count: usize) -> usize
+{
+	let mut lk = PAGE_ALLOC_MANAGER.lock();
+	let mut reserved: usize = 0;
+	while reserved < count && lk.try_new_blank().is_some()
+	{
+		reserved += 1;
+	}
+	reserved
 }
 
 pub fn get_large_page_count() -> usize

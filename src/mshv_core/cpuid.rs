@@ -14,7 +14,7 @@ use core::{arch::x86_64::CpuidResult, slice};
 
 use bitfield_struct::bitfield;
 
-use crate::xpf_core::x86::cpuid::CpuidLeaf;
+use crate::{HVM, xpf_core::x86::cpuid::CpuidLeaf};
 
 /// Number of the Microsoft TLFS CPUID leaves presented by NoirVisor (0x40000000~0x40000006).
 const MSHV_CPUID_LEAF_COUNT: usize = 7;
@@ -349,6 +349,9 @@ impl MshvCpuidType for HypervisorImplementationHardwareFeatures
 {
 	fn guest() -> Self
 	{
-		Self::new().with_msr_bitmaps(true).with_slat(true)
+		// DMA protection is only in use if NoirVisor has taken over an IOMMU.
+		// The hypervisor instance is unavailable until the system is completely subverted.
+		let dma_protection = HVM.get().is_some_and(|hv| hv.is_iommu_active());
+		Self::new().with_msr_bitmaps(true).with_slat(true).with_dma_protection(dma_protection)
 	}
 }

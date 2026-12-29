@@ -372,7 +372,7 @@ impl VirtualMachine
 				{
 					for (i, p) in iterator.enumerate()
 					{
-						info!("Map page {i} with physical address: 0x{p:X}");
+						trace!("Map page {i} with physical address: 0x{p:X}");
 						hpa_list[i] = p;
 					}
 				}
@@ -414,6 +414,21 @@ impl VirtualMachine
 				unsafe {
 					unwrap_status(hypercall(CVM_HYPERCALL_REQUEST_EVENT, &raw mut ctxt, size_of::<CvmHypercallRequestEventContext>()))
 				}
+			}
+			_ => Status::VCPU_NOT_EXIST,
+		}
+	}
+
+	pub fn set_vcpu_option(&self, vcpu_id: u32, option: u32, value: u64) -> Status
+	{
+		type Context = CvmHypercallSetVcpuOptionContext;
+		match self.vcpus.get(vcpu_id as usize)
+		{
+			Some(Some(vp)) =>
+			{
+				let _lk = vp.lock();
+				let mut ctxt = Context { handle: self.handle, vcpu_id, option, rsvd: 0, value };
+				unsafe { unwrap_status(hypercall(CVM_HYPERCALL_SET_VCPU_OPTION, &raw mut ctxt, size_of::<Context>())) }
 			}
 			_ => Status::VCPU_NOT_EXIST,
 		}

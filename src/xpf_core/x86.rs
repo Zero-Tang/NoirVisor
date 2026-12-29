@@ -3023,6 +3023,18 @@ pub mod xstate
 		}
 
 		#[inline(always)]
+		pub fn as_ptr(&self) -> *const u8
+		{
+			self.ptr
+		}
+
+		#[inline(always)]
+		pub fn size(&self) -> usize
+		{
+			self.size
+		}
+
+		#[inline(always)]
 		fn layout(size: usize) -> Layout
 		{
 			// XState must be aligned on 64-byte boundary.

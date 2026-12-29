@@ -1,7 +1,10 @@
 {
 	"DebugPort":"qemu_debugcon",
 	"QemuDebugConPortNumber":233,
+	"LogLevel":"trace",
 	"CpuidPresence":true,
 	"NestedVirtualization":false,
-	"EnableIommu":true
+	"EnableIommu":true,
+	"EnableCvmTests":true,
+	"ReservedLargePages":8
 }

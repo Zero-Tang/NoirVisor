@@ -18,7 +18,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::{arch::x86_64::__cpuid, mem::MaybeUninit, ptr::null_mut, slice, sync::atomic::Ordering};
 
-use efi_helpers::{BS_TABLE, CStr16, EfiAllocator, IMAGE_INFO, clear_screen, handle_protocol, println};
+use efi_helpers::{BS_TABLE, CStr16, EfiAllocator, IMAGE_INFO, cfgmgr::ConfigurationList, clear_screen, handle_protocol, println};
 use r_efi::{
 	efi::{Boolean, Handle, LOADER_DATA, Status, SystemTable},
 	protocols::device_path::{self, End, Media, TYPE_END, TYPE_MEDIA},
@@ -137,6 +137,7 @@ unsafe extern "efiapi" fn uefi_entry(image_handle: Handle, system_table: *mut Sy
 		(systab.hdr.revision & 0xffff) % 10
 	);
 	print_cpu_info();
+	ConfigurationList::init();
 	// Load the driver.
 	let start_image = unsafe { (*BS_TABLE.load(Ordering::Relaxed)).start_image };
 	let hv_img_handle: Handle = match load_hypervisor_driver(image_handle, "\\NoirVisor.efi")
@@ -157,38 +158,47 @@ unsafe extern "efiapi" fn uefi_entry(image_handle: Handle, system_table: *mut Sy
 		}
 	};
 	test_dma(hv_img_handle);
-	match load_hypervisor_driver(image_handle, "\\cvsched.efi")
+	let cvm_tests_enabled =
+		ConfigurationList::ref_global().query("EnableCvmTests").map(|record| record.unwrap_bool(false)).unwrap_or(false);
+	if cvm_tests_enabled
 	{
-		Some(h) =>
+		match load_hypervisor_driver(image_handle, "\\cvsched.efi")
 		{
-			let st = unsafe { start_image(h, null_mut(), null_mut()) };
-			if st.is_error()
+			Some(h) =>
 			{
-				println!("Failed to start scheduler image! Reason: {st}");
-			}
-			else
-			{
-				println!("NoirVisor CVM Scheduler image is successfully started!");
-				#[cfg(target_os = "uefi")]
-				unsafe {
-					let st = nvcvm::uefi::init(system_table);
-					if st.is_error()
-					{
-						println!("Failed to initialize nvcvm crate! Status=0x{:X}", st.as_usize());
-					}
-					else
-					{
-						cvm::test_cvm();
-					}
-				}
-				let st = unsafe { ((*BS_TABLE.load(Ordering::Relaxed)).unload_image)(h) };
+				let st = unsafe { start_image(h, null_mut(), null_mut()) };
 				if st.is_error()
 				{
-					println!("Failed to unload NoirVisor CVM Scheduler image! Reason: {st}");
+					println!("Failed to start scheduler image! Reason: {st}");
+				}
+				else
+				{
+					println!("NoirVisor CVM Scheduler image is successfully started!");
+					#[cfg(target_os = "uefi")]
+					unsafe {
+						let st = nvcvm::uefi::init(system_table);
+						if st.is_error()
+						{
+							println!("Failed to initialize nvcvm crate! Status=0x{:X}", st.as_usize());
+						}
+						else
+						{
+							cvm::run_tests();
+						}
+					}
+					let st = unsafe { ((*BS_TABLE.load(Ordering::Relaxed)).unload_image)(h) };
+					if st.is_error()
+					{
+						println!("Failed to unload NoirVisor CVM Scheduler image! Reason: {st}");
+					}
 				}
 			}
+			None => println!("Failed to load scheduler image!"),
 		}
-		None => println!("Failed to load scheduler image!"),
+	}
+	else
+	{
+		println!("CVM tests are disabled by configuration.");
 	}
 	test_amd_erratum_361();
 	#[cfg(feature = "skip_block")]

@@ -10,7 +10,7 @@
  * or fitness for a particular purpose, etc.).
  */
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 use bitfield_struct::bitfield;
 use core::{
 	arch::{global_asm, x86_64::_xgetbv},
@@ -18,10 +18,11 @@ use core::{
 	ptr::null_mut,
 	sync::atomic::{AtomicBool, Ordering},
 };
-use nvcvm::interface::CvmHandle;
+use spin::RwLock;
 use static_collections::{bitmap::RefBitmap, vec::StaticVec};
 
 use crate::*;
+use custom::{VtCustomVmLockedList, VtCvHostVcpuState};
 use cvm_core::x86::cpuid::StaticCpuidData;
 use drv_core::{
 	iommu::{IommuOps, create_iommu},
@@ -58,6 +59,8 @@ pub(crate) mod ia32;
 #[macro_use]
 #[allow(dead_code)]
 mod vmcs;
+mod custom;
+mod cvexit;
 #[allow(dead_code)]
 mod decode;
 #[allow(dead_code)]
@@ -102,7 +105,8 @@ pub struct VtStackTop
 	pub guest_frame: InterruptStackFrameWithErrorCode,
 	pub xsave_state: *mut c_void,
 	pub vcpu: *mut VtVcpu,
-	pub custom_vcpu: *mut c_void, // NOT IMPLEMENTED IN RUST
+	/// The CVM vCPU running on this processor. Null if the subverted host is running.
+	pub custom_vcpu: *mut c_void,
 	pub nested_vcpu: *mut c_void, // NOT IMPLEMENTED IN RUST
 	pub proc_id: u32,
 	// This flag indicates whether the assembly code should use vmlaunch or vmresume.
@@ -164,6 +168,8 @@ pub struct VtVcpu
 	pub host_nmi: AtomicBool,
 	// This context handles exceptions.
 	pub gs_context: PerCpuGsState,
+	/// States of the subverted host saved while a CVM vCPU is running on this processor.
+	pub cv_host_save: VtCvHostVcpuState,
 }
 
 impl Default for VtVcpu
@@ -194,6 +200,7 @@ impl Default for VtVcpu
 			nmi_pending: false,
 			host_nmi: AtomicBool::new(false),
 			gs_context: PerCpuGsState::default(),
+			cv_host_save: VtCvHostVcpuState::default(),
 		}
 	}
 }
@@ -677,6 +684,10 @@ pub struct VtHypervisor
 	/// Only the host context of a subverted processor can access the IOMMU, and interrupts are blocked there, \
 	/// so the first fault event is guaranteed to be intercepted.
 	pub iommu_fault_events_armed: AtomicBool,
+	/// The VMs of the Customizable VM engine.
+	pub vm_list: VtCustomVmLockedList,
+	/// The MSR-Bitmap of CVM guests. All MSRs are intercepted.
+	pub cvm_msr_bitmap: MemoryDescriptor<1, usize>,
 }
 
 impl VtHypervisor
@@ -726,6 +737,8 @@ impl Default for VtHypervisor
 			rmt_root: ReverseMappingTableRoot::new(),
 			int_space: InterruptSpace::new(),
 			iommu_fault_events_armed: AtomicBool::new(false),
+			vm_list: Arc::new(RwLock::new(Vec::new())),
+			cvm_msr_bitmap: MemoryDescriptor::null(),
 		}
 	}
 }
@@ -838,44 +851,6 @@ impl HypervisorCapabilities for VtHypervisor
 unsafe impl Send for VtHypervisor {}
 unsafe impl Sync for VtHypervisor {}
 
-impl CvmHvOps for VtHypervisor
-{
-	fn create_vm(&self) -> Result<CvmHandle, Status>
-	{
-		Err(Status::NOT_IMPLEMENTED)
-	}
-
-	fn delete_vm(&self, _vm: CvmHandle) -> Result<(), Status>
-	{
-		Err(Status::NOT_IMPLEMENTED)
-	}
-
-	fn create_vcpu(&self, _vm: CvmHandle, _vcpu_id: u32, _vpcb_hpa: u64) -> Result<(), Status>
-	{
-		Err(Status::NOT_IMPLEMENTED)
-	}
-
-	fn delete_vcpu(&self, _vm: CvmHandle, _vcpu_id: u32) -> Result<(), Status>
-	{
-		Err(Status::NOT_IMPLEMENTED)
-	}
-
-	fn set_mapping(&self, _vm: CvmHandle, _info: &nvcvm::interface::CvmMapping, _hpa_list: &[u64]) -> Result<(), Status>
-	{
-		Err(Status::NOT_IMPLEMENTED)
-	}
-
-	fn iopm(&self) -> u64
-	{
-		0
-	}
-
-	fn msrpm(&self) -> u64
-	{
-		0
-	}
-}
-
 impl HypervisorEssentials for VtHypervisor
 {
 	fn subvert_system(&mut self) -> Status
@@ -906,6 +881,18 @@ impl HypervisorEssentials for VtHypervisor
 				apply_msr_whitelist(msr_bitmap);
 			}
 			None => fail_cleanup!("Failed to alloate MSR-Bitmap!"),
+		}
+		match MemoryDescriptor::alloc()
+		{
+			Some(md) =>
+			{
+				// CVM guests do not own any MSRs. Intercept all of them.
+				self.cvm_msr_bitmap = md;
+				unsafe {
+					memset(self.cvm_msr_bitmap.virt.cast(), 0xFF, page_4kb_mult(1));
+				}
+			}
+			None => fail_cleanup!("Failed to allocate CVM MSR-Bitmap!"),
 		}
 		match MemoryDescriptor::alloc()
 		{
@@ -956,6 +943,7 @@ impl HypervisorEssentials for VtHypervisor
 			);
 			vcpu.hypervisor = self as *mut Self as *mut c_void;
 			vcpu.host_xsave.init(self.xsave_size);
+			vcpu.cv_host_save.xstate.init(self.xsave_size);
 			vcpu.vcpu_id = i;
 			self.vcpus.push(vcpu);
 			self.ipi_mailboxes.push(IpiMailbox::new());
